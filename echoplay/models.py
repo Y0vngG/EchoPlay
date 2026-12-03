@@ -15,6 +15,11 @@ class Track:
     video_title: str = ""
     is_video_title_renamed: bool = False
     is_part_title_renamed: bool = False
+    artist: str | None = None
+
+    @property
+    def display_artist(self) -> str:
+        return self.author if self.artist is None else self.artist
 
     @property
     def track_id(self) -> tuple[str, int]:

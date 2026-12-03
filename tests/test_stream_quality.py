@@ -4,6 +4,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import tempfile
 import time
 import unittest
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -12,7 +13,7 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
 from echoplay.models import Track
-from echoplay.services.playback import resolve_audio_stream
+from echoplay.services.playback import MAX_JSON_RESPONSE_BYTES, _get_json, resolve_audio_stream
 from echoplay.services.stream_quality import has_active_vip, select_real_stream
 from echoplay.storage import LibraryStore
 from echoplay.ui.main_window import MainWindow
@@ -93,19 +94,31 @@ class StreamSelectionTests(unittest.TestCase):
         self.assertEqual(select_real_stream(data, "1080P", {}).url, "https://low.test")
 
     def test_resolver_passes_real_quality_parameters(self):
-        track = Track("BV1234567890", "Track", "Artist", "03:00", "", "")
         for quality, qn in (("360P", 16), ("1080P", 80)):
+            page_url = "https://www.bilibili.com/video/BV1234567890/?p=2" if quality == "360P" else ""
+            track = Track("BV1234567890", "Track", "Artist", "03:00", "", page_url,
+                          page_number=1 if page_url else 2)
             data = {"quality": qn, "format": "mp4", "durl": [{"url": "https://video.test"}]}
             if quality == "1080P":
                 data = {"dash": {"audio": [{"id": 30280, "baseUrl": "https://audio.test"}]}}
             with patch("echoplay.services.playback._get_json", side_effect=[
-                {"pages": [{"cid": 123}]}, {}, data,
+                [{"page": 2, "cid": 123}, {"page": 1, "cid": 456}], {}, data,
             ]) as get_json, patch("echoplay.services.playback._wbi_mixin_key", return_value="key"):
                 result = resolve_audio_stream(track, {}, quality)
+                part_request = urlsplit(get_json.call_args_list[0].args[1])
+                self.assertEqual(part_request.path, "/x/player/pagelist")
+                self.assertEqual(parse_qs(part_request.query), {"bvid": [track.bvid]})
                 query = parse_qs(urlsplit(get_json.call_args.args[1]).query)
+                self.assertEqual(query["cid"], ["123"])
                 self.assertEqual(query["qn"], [str(qn)])
                 self.assertEqual(query["fnval"], ["1" if quality == "360P" else "4048"])
                 self.assertEqual(result.url, "https://video.test" if quality == "360P" else "https://audio.test")
+
+    def test_oversized_response_is_rejected_before_json_parsing(self):
+        opener = Mock()
+        opener.open.return_value = BytesIO(b'"' + b"a" * MAX_JSON_RESPONSE_BYTES + b'"')
+        with self.assertRaisesRegex(RuntimeError, "接口响应超过 2 MiB"):
+            _get_json(opener, "https://api.bilibili.com/x/player/pagelist")
 
 
 class QualitySettingsTests(unittest.TestCase):

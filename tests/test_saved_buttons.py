@@ -5,7 +5,7 @@ from dataclasses import replace
 import tempfile
 import unittest
 from unittest.mock import patch
-from PySide6.QtCore import Qt, QSettings
+from PySide6.QtCore import Qt, QSettings, QTimer
 from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 from echoplay.models import Track
@@ -58,6 +58,10 @@ class SavedButtonTests(unittest.TestCase):
                                     add.assert_not_called()
                                 self.assertFalse(w.search_result_click_timer.isActive())
                                 original_size=plus.size()
+                                result_id=next(key for key,item in w.search_result_row_items.items()
+                                               if item.data(Qt.ItemDataRole.UserRole).bvid == track.bvid)
+                                w.search_result_pages[result_id]=[track]
+                                QTimer.singleShot(0, lambda: app.activeModalWidget().join_button.click())
                                 QTest.mouseClick(plus,Qt.MouseButton.LeftButton)
                                 for _ in range(3): app.processEvents()
                                 self.assertEqual(plus.text(),'\u2714');self.assertFalse(plus.isEnabled())

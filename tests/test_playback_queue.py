@@ -1,0 +1,319 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QPoint, QSettings, Qt
+from PySide6.QtGui import QColor
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFrame
+
+from echoplay.models import Track
+from echoplay.storage import LibraryStore
+from echoplay.ui.main_window import MainWindow
+
+
+class PlaybackQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.app = QApplication.instance() or QApplication([])
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+        QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, directory)
+        self.app.setOrganizationName("EchoPlayTests")
+        self.app.setApplicationName("PlaybackQueue")
+        self.store = LibraryStore(Path(directory) / "library.db")
+        self.songs = [Track(f"BV{letter}", letter, "Artist", "3:00", "", "") for letter in "ABCD"]
+        self.store.add_tracks(self.songs)
+        self.enterContext(patch("echoplay.ui.main_window.load_session", return_value={}))
+        self.start_worker = self.enterContext(patch.object(MainWindow, "_start_worker"))
+        self.window = MainWindow(self.store)
+        self.popup = self.window.playback_queue_popup
+        self.addCleanup(self.window.close)
+        self.addCleanup(self.popup.hide)
+        self.window.show()
+        self.app.processEvents()
+
+    def open_queue(self):
+        QTest.mouseClick(self.window.playback_queue_button, Qt.MouseButton.LeftButton)
+        self.app.processEvents()
+        self.assertTrue(self.popup.isVisible())
+
+    def queued_titles(self):
+        tracks = self.popup.tracks
+        return [tracks.item(index).data(Qt.ItemDataRole.UserRole).title for index in range(tracks.count())]
+
+    def play(self, track):
+        self.window.play_library_track(next(item for item in self.window.library_row_items.values()
+                                            if item.data(Qt.ItemDataRole.UserRole).playlist_id == track.playlist_id))
+        self.window.pending_play_id = None
+
+    def select_new_playlist(self, name, tracks):
+        playlist_id = self.store.create_playlist(name)
+        self.store.add_tracks_to_playlist(playlist_id, tracks)
+        self.window._refresh_library_playlists()
+        sidebar = self.window.library_playlist_list
+        sidebar.setCurrentRow(sidebar.count() - 1)
+        return playlist_id
+
+    def double_click_queue_row(self, row):
+        tracks = self.popup.tracks
+        position = tracks.visualItemRect(tracks.item(row)).center()
+        QTest.mouseClick(tracks.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        QTest.mouseDClick(tracks.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        self.app.processEvents()
+
+    def test_same_button_opens_and_closes_the_queue_in_window_event_dispatch(self):
+        button = self.window.playback_queue_button
+        position = button.mapTo(self.window, button.rect().center())
+        for visible in (True, False, True, False):
+            QTest.mouseClick(self.window.windowHandle(), Qt.MouseButton.LeftButton, pos=position)
+            self.app.processEvents()
+            self.assertEqual(self.popup.isVisible(), visible)
+
+        self.open_queue()
+        QTest.mouseClick(self.window.windowHandle(), Qt.MouseButton.LeftButton, pos=QPoint(1, 1))
+        self.app.processEvents()
+        self.assertFalse(self.popup.isVisible())
+
+        self.open_queue()
+        QTest.keyClick(button, Qt.Key.Key_Escape)
+        self.assertFalse(self.popup.isVisible())
+
+    def test_popup_renders_rounded_corners(self):
+        self.open_queue()
+        underlay = QFrame(self.window)
+        swatch = QColor("#cb4e2d")
+        underlay.setStyleSheet(f"background-color: {swatch.name()};")
+        underlay.setGeometry(self.popup.geometry())
+        underlay.show()
+        underlay.stackUnder(self.popup)
+        self.app.processEvents()
+
+        frame = self.window.grab()
+        image = frame.toImage()
+        scale = frame.devicePixelRatio()
+
+        def color_at(point):
+            return image.pixelColor(int(point.x() * scale), int(point.y() * scale))
+
+        bounds = self.popup.geometry()
+        for point in (bounds.topLeft(), bounds.topRight(), bounds.bottomLeft(), bounds.bottomRight()):
+            self.assertEqual(color_at(point), swatch)
+        self.assertEqual(color_at(bounds.topLeft() + QPoint(bounds.width() // 2, 0)),
+                         QColor(self.window._theme_colors()["border"]))
+
+    def test_reopening_the_same_queue_scrolls_back_to_its_first_song(self):
+        self.store.add_tracks([Track(f"BV{number}", f"Song {number:02}", "Artist", "3:00", "", "")
+                               for number in range(20)])
+        self.window.refresh_library()
+        self.open_queue()
+        tracks = self.popup.tracks
+        first_song = tracks.item(0)
+        scrollbar = tracks.verticalScrollBar()
+        self.assertGreater(scrollbar.maximum(), scrollbar.minimum())
+        scrollbar.setValue(scrollbar.maximum())
+        self.assertLess(tracks.visualItemRect(first_song).bottom(), 0)
+
+        self.popup.hide()
+        self.open_queue()
+        self.assertIs(tracks.item(0), first_song)
+        self.assertEqual(scrollbar.value(), scrollbar.minimum())
+        self.assertEqual(tracks.visualItemRect(first_song).top(), 0)
+
+    def test_double_click_plays_that_song_and_refreshes_the_open_queue(self):
+        self.play(self.songs[1])
+        self.open_queue()
+        self.assertEqual(self.queued_titles(), list("CDAB"))
+        self.start_worker.reset_mock()
+        self.double_click_queue_row(1)
+        self.start_worker.assert_called_once()
+        self.assertEqual(self.start_worker.call_args.args[0].args[0], self.songs[3])
+        self.assertEqual(self.window.current_track, self.songs[3])
+        self.assertTrue(self.popup.isVisible())
+        self.assertEqual(self.queued_titles(), list("AB"))
+        self.assertEqual(self.popup.tracks.visualItemRect(self.popup.tracks.item(0)).top(), 0)
+
+        self.window.pending_play_id = None
+        self.window._next_playlist_track(automatic=True)
+        self.assertEqual(self.window.current_track, self.songs[0])
+        self.assertEqual(self.queued_titles(), ["B"])
+        self.window.pending_play_id = None
+        self.window.play_next()
+        self.assertEqual(self.window.current_track, self.songs[1])
+        self.assertEqual(self.queued_titles(), [])
+
+    def test_selecting_the_last_song_keeps_the_queue_empty_until_next_round(self):
+        self.window._play_track(self.songs[1])
+        self.open_queue()
+        self.assertEqual(self.queued_titles(), list("CDAB"))
+        self.start_worker.reset_mock()
+        self.double_click_queue_row(3)
+        self.assertEqual(self.window.current_track, self.songs[1])
+        self.start_worker.assert_not_called()
+        self.assertEqual(self.queued_titles(), [])
+
+        self.popup.hide()
+        self.open_queue()
+        self.assertEqual(self.queued_titles(), [])
+        with patch.object(self.window, "_start_worker") as start_prefetch:
+            self.window._schedule_next_audio_prefetch()
+            start_prefetch.assert_not_called()
+
+        self.window.pending_play_id = None
+        self.window._next_playlist_track(automatic=True)
+        self.assertEqual(self.window.current_track, self.songs[2])
+        self.assertEqual(self.queued_titles(), list("DABC"))
+
+    def test_double_click_can_restart_a_single_loop_song_played_from_search(self):
+        searched = Track("BVsearch", "Search result", "Artist", "3:00", "", "")
+        self.window._request_play_track(searched, record_history=True)
+        self.window.pending_play_id = None
+        self.window.playback_order_buttons["单曲循环"].click()
+        self.open_queue()
+        self.start_worker.reset_mock()
+        self.double_click_queue_row(0)
+        self.start_worker.assert_called_once()
+        self.assertEqual(self.start_worker.call_args.args[0].args[0], searched)
+        self.assertEqual(self.queued_titles(), [])
+        self.window.pending_play_id = None
+        self.window._next_playlist_track(automatic=True)
+        self.assertEqual(self.window.current_track, searched)
+        self.assertEqual(self.queued_titles(), [])
+
+    def test_popup_sits_to_the_right_of_modes_and_list_loop_tracks_next_song(self):
+        for skin in ("default", "excel"):
+            self.window._set_skin(skin)
+            for theme in ("light", "dark"):
+                self.window._set_theme(theme)
+                self.app.processEvents()
+                button = self.window.playback_queue_button
+                shuffle_button = self.window.playback_order_buttons["随机播放"]
+                self.assertGreater(button.geometry().left(), shuffle_button.geometry().right())
+                self.assertEqual(button.geometry().center().y(), shuffle_button.geometry().center().y())
+                self.assertEqual(button.size(), shuffle_button.size())
+                self.assertFalse(button.icon().isNull())
+                self.open_queue()
+                self.assertEqual(button.mapToGlobal(button.rect().topLeft()).y() - 6,
+                                 self.popup.mapToGlobal(QPoint(0, self.popup.height())).y())
+                self.popup.hide()
+
+        self.open_queue()
+        self.assertEqual(self.queued_titles(), list("ABCD"))
+        self.play(self.songs[1])
+        self.assertEqual(self.popup.mode_label.text(), "列表循环")
+        self.assertEqual(self.queued_titles(), list("CDAB"))
+        self.window.play_next()
+        self.assertEqual(self.window.current_track.title, "C")
+        self.assertEqual(self.queued_titles(), list("DABC"))
+
+    def test_single_loop_shows_the_current_track_and_manual_next_still_advances(self):
+        self.window.playback_order_buttons["单曲循环"].click()
+        self.open_queue()
+        self.assertEqual(self.queued_titles(), [])
+        self.assertTrue(self.popup.empty_message.isVisible())
+        self.play(self.songs[1])
+        self.assertEqual(self.queued_titles(), ["B"])
+        self.window._next_playlist_track(automatic=True)
+        self.assertEqual(self.window.current_track.title, "B")
+        self.window.pending_play_id = None
+        self.window.play_next()
+        self.assertEqual(self.window.current_track.title, "C")
+        self.assertEqual(self.queued_titles(), ["C"])
+
+    def test_list_loop_uses_the_full_playlist_even_when_the_library_view_is_filtered(self):
+        self.select_new_playlist("First", [self.songs[1], self.songs[3]])
+        self.window.library_filter.setText("D")
+        self.window.refresh_library()
+        self.assertEqual(self.window.library_items.count(), 1)
+        self.play(self.songs[3])
+        self.open_queue()
+        self.assertEqual(self.queued_titles(), list("BD"))
+
+        self.popup.hide()
+        second_playlist = self.select_new_playlist("Second", [self.songs[0], self.songs[2]])
+        self.assertEqual(self.window.library_items.count(), 0)
+        self.open_queue()
+        self.assertEqual(self.queued_titles(), list("BD"))
+        self.window.play_next()
+        self.assertEqual(self.window.current_track.title, "B")
+        self.assertEqual(self.queued_titles(), list("DB"))
+
+        self.popup.hide()
+        self.window.library_filter.clear()
+        self.window.refresh_library()
+        self.play(self.songs[2])
+        self.open_queue()
+        self.assertEqual(self.queued_titles(), list("AC"))
+        self.window.library_playlist_list.setCurrentRow(1)
+        self.window._add_library_track_to_playlist(second_playlist, self.songs[3])
+        self.assertEqual(self.queued_titles(), list("DAC"))
+
+    def test_shuffle_and_queue_jump_stay_with_the_originating_playlist(self):
+        self.select_new_playlist("Source", [self.songs[0], self.songs[1], self.songs[3]])
+        self.window.library_filter.setText("B")
+        self.window.refresh_library()
+        self.play(self.songs[1])
+        self.window.playback_order_buttons["随机播放"].click()
+        self.select_new_playlist("Browsing", [self.songs[2]])
+        with patch("echoplay.ui.main_window.shuffle", side_effect=lambda ids: ids.reverse()):
+            self.open_queue()
+            self.assertEqual(self.queued_titles(), list("DA"))
+            self.double_click_queue_row(0)
+            self.assertEqual(self.window.current_track.title, "D")
+            self.assertEqual(self.queued_titles(), ["A"])
+            self.window.pending_play_id = None
+            self.window._next_playlist_track(automatic=True)
+            self.assertEqual(self.window.current_track.title, "A")
+            self.assertEqual(self.queued_titles(), [])
+
+    def test_playing_the_same_loading_song_can_select_a_new_source_playlist(self):
+        self.select_new_playlist("First", self.songs[:2])
+        self.window.play_library_track(self.window.library_items.item(0))
+        self.start_worker.reset_mock()
+        self.select_new_playlist("Second", [self.songs[0], self.songs[2]])
+        self.window.play_library_track(self.window.library_items.item(0))
+        self.start_worker.assert_not_called()
+        self.open_queue()
+        self.assertEqual(self.queued_titles(), list("CA"))
+
+    def test_shuffle_uses_the_same_upcoming_order_and_refreshes_on_playlist_changes(self):
+        self.play(self.songs[1])
+        self.window.playback_order_buttons["随机播放"].click()
+        with patch("echoplay.ui.main_window.shuffle", side_effect=lambda ids: ids.reverse()) as shuffle:
+            self.open_queue()
+            self.assertEqual(self.queued_titles(), list("DCA"))
+            self.popup.hide()
+            self.open_queue()
+            self.assertEqual(self.queued_titles(), list("DCA"))
+            shuffle.assert_called_once()
+
+            self.window.play_next()
+            self.assertEqual(self.window.current_track.title, "D")
+            self.assertEqual(self.queued_titles(), list("CA"))
+            self.window.pending_play_id = None
+            self.double_click_queue_row(1)
+            self.assertEqual(self.window.current_track.title, "A")
+            self.assertEqual(self.queued_titles(), [])
+
+            self.select_new_playlist("Subset", [self.songs[1], self.songs[3]])
+            self.assertEqual(self.queued_titles(), [])
+            self.play(self.songs[1])
+            self.assertEqual(self.queued_titles(), ["D"])
+
+    def test_shuffle_double_click_keeps_only_the_songs_below_the_selected_row(self):
+        self.play(self.songs[1])
+        self.window.playback_order_buttons["随机播放"].click()
+        with patch("echoplay.ui.main_window.shuffle", side_effect=lambda ids: ids.reverse()) as shuffle:
+            self.open_queue()
+            self.assertEqual(self.queued_titles(), list("DCA"))
+            self.double_click_queue_row(1)
+            self.assertEqual(self.window.current_track.title, "C")
+            self.assertEqual(self.queued_titles(), ["A"])
+            self.window.pending_play_id = None
+            self.window._next_playlist_track(automatic=True)
+            self.assertEqual(self.window.current_track.title, "A")
+            self.assertEqual(self.queued_titles(), [])
+            shuffle.assert_called_once()

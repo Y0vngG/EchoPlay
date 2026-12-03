@@ -3,18 +3,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import tempfile
 import io
+import sqlite3
 import wave
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtTest import QTest
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication
 
 from echoplay.models import Track
 from echoplay.storage import LibraryStore
-from echoplay.ui.library_helpers import group_library_tracks
 from echoplay.ui.main_window import MainWindow
 from echoplay.ui.widgets import MarqueeLabel
 from echoplay.services.prefetch import AudioPrefetch
@@ -43,19 +43,34 @@ class ResourceOptimizationTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.directory.cleanup()
 
-    def wait_until(self, condition):
-        for _ in range(100):
-            if condition():
-                return True
-            QTest.qWait(10)
-        return condition()
+    def test_collection_membership_survives_single_part_removal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = LibraryStore(Path(directory) / "library.db")
+            first, second, standalone = track(1), track(2), track(1, True)
+            store.add_tracks([first, second, standalone])
+            self.assertEqual(store.get_track(first), first)
+            self.assertEqual(store.get_track(standalone), standalone)
+            self.assertEqual(set(store.list_collection_tracks(first.bvid)), {first, second})
+            store.remove_library_page(second.bvid, second.page_number)
+            self.assertIsNone(store.get_track(second))
+            self.assertEqual(store.list_collection_bvids(), {first.bvid})
+            self.assertEqual(set(store.list_tracks()), {first, standalone})
+            self.assertEqual(store.remove_library_collection(first.bvid), 1)
+            self.assertEqual(store.list_collection_bvids(), set())
+            self.assertEqual(store.list_tracks(), [standalone])
 
-    def test_grouping_preserves_standalone_and_collection_order(self):
-        tracks = [track(2), track(1, True), track(1)]
-        rows = group_library_tracks(tracks)
-        self.assertEqual(rows[0][1], [tracks[0], tracks[2]])
-        self.assertEqual(rows[1], (tracks[1], [tracks[1]], True))
-        self.assertEqual(tracks, [track(2), track(1, True), track(1)])
+    def test_playlist_batch_rolls_back_and_counts_only_new_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = LibraryStore(Path(directory) / "library.db")
+            first, second = track(1), track(2)
+            store.add_tracks([first, second])
+            playlist = store.create_playlist("Test")
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.add_tracks_to_playlist(playlist, [first, track(3)])
+            self.assertEqual(store.list_playlist_tracks(playlist), [])
+            self.assertEqual(store.add_tracks_to_playlist(playlist, [first, first, second]), 2)
+            self.assertEqual(store.add_tracks_to_playlist(playlist, [second]), 0)
+            self.assertEqual(set(store.list_playlist_tracks(playlist)), {first, second})
 
     def test_playback_order_survives_window_restart(self):
         settings = QSettings()
@@ -125,12 +140,13 @@ class ResourceOptimizationTests(unittest.TestCase):
             with patch("echoplay.ui.main_window.load_session", return_value={}):
                 window = MainWindow(store)
             try:
+                filter_timeout = QSignalSpy(window._library_filter_timer.timeout)
                 with patch.object(window, "_list_current_library_tracks",
                                   wraps=window._list_current_library_tracks) as listing:
                     for query in ("C", "Co", "Col"):
                         window.library_filter.setText(query)
                     self.assertEqual(listing.call_count, 0)
-                    QTest.qWait(300)
+                    self.assertTrue(filter_timeout.wait(2000))
                     self.assertGreater(listing.call_count, 0)
                     self.assertEqual(window.library_items.count(), 1)
                 for skin in ("excel", "default"):
@@ -139,7 +155,7 @@ class ResourceOptimizationTests(unittest.TestCase):
                         window._set_theme(theme)
                         self.app.processEvents()
                 window.library_filter.setText("no matching result")
-                QTest.qWait(300)
+                self.assertTrue(filter_timeout.wait(2000))
                 self.assertEqual(window.library_items.count(), 0)
             finally:
                 window.close()
@@ -200,52 +216,37 @@ class ResourceOptimizationTests(unittest.TestCase):
             finally:
                 window.close()
 
-    def test_library_click_toggles_collection_but_double_click_only_plays(self):
+    def test_library_double_click_plays_the_selected_part(self):
         for skin in ("default", "excel"):
             with self.subTest(skin=skin), tempfile.TemporaryDirectory() as directory:
                 store = LibraryStore(Path(directory) / "library.db")
-                for page in (1, 2, 3):
-                    store.add(track(page))
-                store.add(track(1, True))
+                first, second, third, standalone = track(1), track(2), track(3), track(1, True)
+                store.add_tracks([first, second, third, standalone])
                 with patch("echoplay.ui.main_window.load_session", return_value={}), \
                      patch.object(MainWindow, "_start_worker") as worker:
                     window = MainWindow(store)
                     try:
                         window._set_skin(skin)
                         window.page_stack.setCurrentWidget(window.library_tab)
-                        window.library_click_timer.setInterval(20)
                         window.show()
                         self.app.processEvents()
                         item = next(item for item in window.library_row_items.values()
-                                    if len(window.library_tracks_by_item[id(item)]) > 1)
-                        label = window.library_title_labels[id(item)]
-                        panel = window.library_page_panels[id(item)]
-                        self.assertTrue(panel.isHidden())
+                                    if item.data(Qt.ItemDataRole.UserRole).playlist_id == second.playlist_id)
+                        viewport = window.library_items.viewport()
+                        position = window.library_items.visualItemRect(item).center()
                         worker.reset_mock()
-                        QTest.mouseClick(label, Qt.MouseButton.LeftButton)
-                        self.assertTrue(self.wait_until(lambda: not panel.isHidden()))
-                        self.assertEqual(window.library_page_lists[id(item)].count(), 3)
+                        QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=position)
+                        self.assertTrue(item.isSelected())
                         worker.assert_not_called()
-                        QTest.mouseClick(window.library_page_lists[id(item)].viewport(),
-                                         Qt.MouseButton.LeftButton)
-                        QTest.qWait(40)
-                        self.assertFalse(panel.isHidden())
-                        QTest.mouseClick(label, Qt.MouseButton.LeftButton)
-                        self.assertTrue(self.wait_until(panel.isHidden))
-                        with patch.object(window, "play_library_track") as play:
-                            QTest.mouseClick(label, Qt.MouseButton.LeftButton)
-                            QTest.mouseDClick(label, Qt.MouseButton.LeftButton)
-                            QTest.qWait(40)
-                            play.assert_called_once_with(item)
-                            self.assertTrue(panel.isHidden())
-                        single = next(item for item in window.library_row_items.values()
-                                      if item.data(Qt.ItemDataRole.UserRole).is_standalone)
-                        QTest.mouseClick(window.library_title_labels[id(single)], Qt.MouseButton.LeftButton)
-                        self.assertFalse(window.library_click_timer.isActive())
-                        QTest.mouseClick(label, Qt.MouseButton.LeftButton)
-                        window.refresh_library()
-                        QTest.qWait(40)
-                        self.assertIsNone(window.pending_library_click)
-                        self.assertFalse(window.library_click_timer.isActive())
+                        self.assertEqual(window.library_items.count(), 4)
+                        QTest.mouseDClick(viewport, Qt.MouseButton.LeftButton, pos=position)
+                        worker.assert_called_once()
+                        self.assertEqual(window.current_track.playlist_id, second.playlist_id)
+                        self.assertEqual(window.current_track.title, second.part_title)
+                        self.assertEqual(
+                            [entry.playlist_id for entry in window.playlist],
+                            [window.library_items.item(index).data(Qt.ItemDataRole.UserRole).playlist_id
+                             for index in range(window.library_items.count())],
+                        )
                     finally:
                         window.close()

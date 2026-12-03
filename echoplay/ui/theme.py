@@ -1,6 +1,6 @@
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
-from PySide6.QtWidgets import QApplication, QFrame, QSizePolicy
+from PySide6.QtWidgets import QApplication, QSizePolicy
 
 from echoplay.ui.widgets import ExcelSheetStack
 from echoplay.ui.icons import _make_control_icon
@@ -20,6 +20,7 @@ class ThemeMixin:
         self.library_items.setProperty("excelCells", excel)
         self.library_items.setProperty("sheetColor", colors["panel"])
         self.library_items.setProperty("gridColor", colors["border"])
+        self.library_items.setProperty("rowHoverColor", QColor(colors["hover"]) if excel else QColor(128, 128, 128, 32))
         self.library_items.viewport().update()
         self.excel_ribbon.set_theme(self.theme)
         self.excel_ribbon.setVisible(excel)
@@ -80,61 +81,10 @@ class ThemeMixin:
         self.library_playlist_header.setFixedHeight(
             ExcelSheetStack.cell_height if excel else 34
         )
+        self.library_browse_button.setIcon(
+            _make_control_icon("switch_view", QColor(colors["accent"]))
+        )
         self._update_library_playlist_item_sizes()
-        for item_id, item in self.library_row_items.items():
-            title = self.library_title_labels.get(item_id)
-            author = self.library_author_labels.get(item_id)
-            for label in (title, author):
-                if label is not None:
-                    label.setMinimumHeight(
-                        ExcelSheetStack.cell_height - 1 if excel else 0
-                    )
-                    label.setMaximumHeight(
-                        ExcelSheetStack.cell_height - 1
-                        if excel
-                        else 16777215
-                    )
-            container = self.library_items.itemWidget(item)
-            row = (
-                container.findChild(QFrame, "libraryTrackRow")
-                if container is not None
-                else None
-            )
-            if row is not None and row.layout() is not None:
-                default_spacing = self.library_row_layout_spacings.get(
-                    item_id
-                )
-                if default_spacing is not None:
-                    row.layout().setSpacing(0 if excel else default_spacing)
-                row.layout().setContentsMargins(
-                    0 if excel else 10,
-                    0 if excel else 4,
-                    0 if excel else 8,
-                    0 if excel else 4,
-                )
-            inner_layouts = self.library_track_inner_layouts.get(item_id)
-            default_margins = self.library_track_inner_layout_defaults.get(
-                item_id
-            )
-            if inner_layouts is not None and default_margins is not None:
-                for inner_layout, margins in zip(
-                    inner_layouts, default_margins
-                ):
-                    if excel:
-                        inner_layout.setContentsMargins(0, 0, 0, 0)
-                        inner_layout.setSpacing(0)
-                    else:
-                        left, top, right, bottom, spacing = margins
-                        inner_layout.setContentsMargins(
-                            left, top, right, bottom
-                        )
-                        inner_layout.setSpacing(spacing)
-            page_panel = self.library_page_panels.get(item_id)
-            self._set_library_details_margins(page_panel)
-            page_list = self.library_page_lists.get(item_id)
-            if page_list is not None:
-                self._size_collection_page_list(page_list)
-            self._update_library_item_size(item)
         self.search_input.setMinimumHeight(
             ExcelSheetStack.cell_height if excel else 0
         )
@@ -212,12 +162,6 @@ class ThemeMixin:
         painter.end()
         self.playing_page_icon = QIcon(playing_page_pixmap)
         excel_search_button_color = colors["accent"]
-        library_track_background = (
-            colors["panel"] if excel else "transparent"
-        )
-        library_track_border = (
-            f"1px solid {colors['border']}" if excel else "none"
-        )
         stylesheet = f"""
             QWidget#mainRoot {{
                 background-color: {colors["window"]};
@@ -283,14 +227,17 @@ class ThemeMixin:
                 color: {colors["accent"]};
                 font-size: 34px;
             }}
-            QToolButton#playlistAddButton {{
+            QToolButton#playlistAddButton, QToolButton#libraryBrowseButton {{
                 background-color: transparent;
                 color: {colors["accent"]};
                 border: 1px solid {colors["border"]};
                 border-radius: 9px;
+            }}
+            QToolButton#playlistAddButton {{
                 font-size: 20px;
             }}
-            QToolButton#playlistAddButton:hover {{
+            QToolButton#libraryBrowseButton {{ padding: 2px; }}
+            QToolButton#playlistAddButton:hover, QToolButton#libraryBrowseButton:hover {{
                 background-color: {colors["hover"]};
                 border-color: {colors["accent"]};
             }}
@@ -335,19 +282,28 @@ class ThemeMixin:
                 background-color: {colors["hover"]};
                 border-color: {colors["border"]};
             }}
-            QToolButton#playbackOrderButton {{
+            QToolButton#playbackOrderButton, QToolButton#playbackQueueButton {{
                 background-color: transparent;
                 border: 1px solid transparent;
                 border-radius: 9px;
                 padding: 4px;
             }}
-            QToolButton#playbackOrderButton:hover {{
+            QToolButton#playbackOrderButton:hover, QToolButton#playbackQueueButton:hover {{
                 background-color: {colors["hover"]};
                 border-color: {colors["border"]};
             }}
             QToolButton#playbackOrderButton:checked {{
                 background-color: {colors["hover"]};
                 border-color: {colors["accent"]};
+            }}
+            QFrame#playbackQueuePopup {{
+                background-color: {colors["panel"]};
+                border: 1px solid {colors["border"]};
+                border-radius: 12px;
+            }}
+            QListWidget#playbackQueueTracks {{
+                border: none;
+                padding: 0;
             }}
             QPushButton#searchButton {{
                 background-color: {colors["accent"]};
@@ -545,8 +501,7 @@ class ThemeMixin:
             }}
             QPushButton#searchButton,
             QPushButton#searchButton:hover,
-            QPushButton#searchButton:pressed,
-            QPushButton#searchButton:disabled {{
+            QPushButton#searchButton:pressed {{
                 background-color: {excel_search_button_color};
                 color: #ffffff;
                 border: none;
@@ -563,6 +518,7 @@ class ThemeMixin:
             }}
             QPushButton#playbackControlButton,
             QToolButton#volumeButton,
+            QToolButton#playbackQueueButton,
             QToolButton#playbackOrderButton {{
                 background-color: {colors["panel"]};
                 border: 1px solid {colors["border"]};
@@ -570,6 +526,7 @@ class ThemeMixin:
             }}
             QPushButton#playbackControlButton:hover,
             QToolButton#volumeButton:hover,
+            QToolButton#playbackQueueButton:hover,
             QToolButton#playbackOrderButton:hover,
             QToolButton#playbackOrderButton:checked {{
                 background-color: {colors["hover"]};
@@ -580,6 +537,7 @@ class ThemeMixin:
             }}
             QToolButton#taskbarIconTile,
             QToolButton#taskbarIconAdd,
+            QToolButton#libraryBrowseButton,
             QToolButton#playlistAddButton {{
                 border-radius: 0;
             }}
@@ -717,13 +675,13 @@ class ThemeMixin:
                 background-color: {colors["border"]};
                 border: none;
             }}
-            QListWidget#searchResultPages, QListWidget#libraryResultPages {{
+            QListWidget#searchResultPages {{
                 background-color: {colors["panel"]};
                 border: none;
                 border-left: 1px solid {colors["border"]};
                 padding: 0;
             }}
-            QListWidget#searchResultPages::item, QListWidget#libraryResultPages::item {{
+            QListWidget#searchResultPages::item {{
                 padding: 0 4px;
                 border-bottom: 1px solid {colors["border"]};
             }}
@@ -800,24 +758,6 @@ class ThemeMixin:
                 border-bottom: none;
                 padding: 0 4px;
             }}
-            QListWidget#libraryItems::item {{
-                border-bottom: none;
-                padding: 0;
-            }}
-            QListWidget#libraryItems::item:selected {{
-                background-color: transparent;
-            }}
-            QListWidget#libraryItems::item:hover,
-            QListWidget#libraryItems::item:selected:hover {{
-                background-color: transparent;
-            }}
-            QFrame#libraryTrackRow {{
-                background-color: {library_track_background};
-                border-left: {library_track_border};
-                border-right: {library_track_border};
-                border-bottom: {library_track_border};
-                border-top: none;
-            }}
             QFrame#libraryColumnBorder {{
                 background-color: {colors["border"]};
                 border: none;
@@ -866,7 +806,15 @@ class ThemeMixin:
             }}
             QAbstractScrollArea::corner {{ background-color: {colors["scroll_track"]}; }}
         """
+        stylesheet += f"""
+            QPushButton#searchButton:disabled {{
+                background-color: {colors["border"]};
+                border-color: {colors["border"]};
+                color: {colors["muted"]};
+            }}
+        """
         self.setStyleSheet(stylesheet)
+        self.library_items.doItemsLayout()
         for item in self.search_result_row_items.values():
             self._update_search_result_item_size(item)
         self._refresh_navigation_icons()

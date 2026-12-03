@@ -33,10 +33,10 @@ class CollectionWidthTests(unittest.TestCase):
         for _ in range(3):
             self.app.processEvents()
 
-    def check_widths(self, page):
+    def test_search_collection_width_is_stable(self):
         for skin in ("default", "excel"):
             for theme in ("light", "dark"):
-                with self.subTest(page=page, skin=skin, theme=theme):
+                with self.subTest(skin=skin, theme=theme):
                     with tempfile.TemporaryDirectory() as directory:
                         pages = [Track("BV1234567890", "Collection with a long title " * 2,
                                        "Artist", "03:00", "", "", page_number=i,
@@ -54,24 +54,14 @@ class CollectionWidthTests(unittest.TestCase):
                                 window._set_skin(skin)
                                 window._set_theme(theme)
                                 window.resize(1200, 800)
-                                if page == "search":
-                                    window.page_stack.setCurrentWidget(window.search_tab)
-                                    window._append_search_results([pages[0]], 1)
-                                    item = next(iter(window.search_result_row_items.values()))
-                                    window._search_result_pages_loaded(item, pages)
-                                    listing = window.results
-                                    details = window.search_result_page_lists[id(item)]
-                                    toggle = window.toggle_search_result_pages
-                                    update_size = window._update_search_result_item_size
-                                else:
-                                    window.page_stack.setCurrentWidget(window.library_tab)
-                                    item = next(iter(window.library_row_items.values()))
-                                    window.library_pages_by_bvid[pages[0].bvid] = pages
-                                    window.toggle_library_pages(item)
-                                    listing = window.library_items
-                                    details = window.library_page_lists[id(item)]
-                                    toggle = window.toggle_library_pages
-                                    update_size = window._update_library_item_size
+                                window.page_stack.setCurrentWidget(window.search_tab)
+                                window._append_search_results([pages[0]], 1)
+                                item = next(iter(window.search_result_row_items.values()))
+                                window._search_result_pages_loaded(item, pages)
+                                listing = window.results
+                                details = window.search_result_page_lists[id(item)]
+                                toggle = window.toggle_search_result_pages
+                                update_size = window._update_search_result_item_size
                                 window.show()
                                 self.settle()
                                 container = listing.itemWidget(item)
@@ -125,9 +115,3 @@ class CollectionWidthTests(unittest.TestCase):
                                 self.assertEqual(container.width(), resized_width)
                             finally:
                                 window.close()
-
-    def test_search_collection_width_is_stable(self):
-        self.check_widths("search")
-
-    def test_library_collection_width_is_stable(self):
-        self.check_widths("library")

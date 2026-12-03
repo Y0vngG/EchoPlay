@@ -6,8 +6,10 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
-from PySide6.QtCore import QBuffer, QIODevice, QSettings
+from urllib.error import URLError
+from PySide6.QtCore import QBuffer, QIODevice, QSettings, Qt
 from PySide6.QtGui import QPixmap, QColor
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from echoplay.models import Track
 from echoplay.services import bilibili as api
@@ -45,6 +47,17 @@ class SearchServicePerformanceTests(unittest.TestCase):
             api.search_videos('music',cookies={'SESSDATA':'account-a'})
             self.assertEqual(nav.call_count,4)
 
+    def test_search_challenge_and_connection_refusal_are_reported(self):
+        with patch.object(api, "build_opener") as build, \
+                patch.object(api, "_open_nav_data", return_value={}), \
+                patch.object(api, "mixin_key", return_value="key"), \
+                patch.object(api, "_open_api_json", return_value={"v_voucher": "challenge"}):
+            with self.assertRaisesRegex(api.BilibiliError, "要求验证"):
+                api.search_videos("music")
+            build.return_value.open.side_effect = URLError(ConnectionRefusedError())
+            with self.assertRaisesRegex(api.BilibiliError, "系统代理"):
+                api.search_videos("music")
+
     def test_covers_are_cached_by_url_with_bounded_memory_and_failures_not_cached(self):
         track=Track('BV1','Song','Artist','03:00','https://cover.test/a.jpg','')
         response=Mock();response.read.return_value=b'123456'
@@ -77,6 +90,79 @@ class SearchQueuePerformanceTests(unittest.TestCase):
 
     def tearDown(self):
         self.window.close();self.app.processEvents();self.directory.cleanup()
+
+    def test_signed_in_window_searches_public_videos_on_each_page(self):
+        window = self.window
+        window.bilibili_cookies = {"SESSDATA": "signed-in-account"}
+        window.search_input.setText("music")
+        with patch.object(window, "_start_worker") as start:
+            window.search()
+            first = start.call_args.args[0]
+            self.assertIs(first.function, api.search_videos)
+            self.assertEqual((first.args, first.kwargs), (("music",), {"page": 1}))
+
+            window._finish_search_request(window.search_generation)
+            window.next_search_page = 2
+            window.results.verticalScrollBar().setRange(0, 10)
+            window._maybe_load_next_search_page(10)
+            second = start.call_args.args[0]
+            self.assertIs(second.function, api.search_videos)
+            self.assertEqual((second.args, second.kwargs), (("music",), {"page": 2}))
+            self.assertFalse(window.search_button.isEnabled())
+            QTest.keyClick(window.search_input, Qt.Key.Key_Return)
+            self.assertEqual(start.call_count, 2)
+            second.signals.failed.emit("network error")
+            self.assertTrue(window.search_button.isEnabled())
+
+    def test_pending_search_disables_button_and_return_in_each_theme(self):
+        window = self.window
+        window.page_stack.setCurrentWidget(window.search_tab)
+        window.show()
+        window.search_input.setText("music")
+        with patch.object(window, "_start_worker") as start:
+            for skin in ("default", "excel"):
+                window._set_skin(skin)
+                for theme in ("light", "dark"):
+                    window._set_theme(theme)
+                    self.app.processEvents()
+                    start.reset_mock()
+                    QTest.mouseClick(window.search_button, Qt.MouseButton.LeftButton)
+                    start.assert_called_once()
+                    self.assertFalse(window.search_button.isEnabled())
+                    image = window.search_button.grab().toImage()
+                    self.assertEqual(image.pixelColor(5, image.height() // 2),
+                                     QColor(window._theme_colors()["border"]))
+                    QTest.mouseClick(window.search_button, Qt.MouseButton.LeftButton)
+                    QTest.keyClick(window.search_input, Qt.Key.Key_Return)
+                    QTest.keyClick(window.search_input, Qt.Key.Key_Enter)
+                    start.assert_called_once()
+                    start.call_args.args[0].signals.succeeded.emit([])
+                    self.assertTrue(window.search_button.isEnabled())
+
+    def test_viewing_playback_history_keeps_search_locked_until_request_finishes(self):
+        window = self.window
+        window.search_input.setText("first query")
+        with patch.object(window, "_start_worker") as start, \
+                patch("echoplay.ui.main_window.QMessageBox.warning") as warning:
+            window.search()
+            first = start.call_args.args[0]
+            first_generation = window.search_generation
+            window.show_playback_history()
+            window.search_input.setText("second query")
+            QTest.keyClick(window.search_input, Qt.Key.Key_Return)
+            start.assert_called_once()
+            self.assertFalse(window.search_button.isEnabled())
+
+            first.signals.succeeded.emit([])
+            self.assertTrue(window.search_button.isEnabled())
+            self.assertIn("暂无播放历史", window.search_status.text())
+            QTest.keyClick(window.search_input, Qt.Key.Key_Return)
+            self.assertEqual(start.call_count, 2)
+            window._search_page_succeeded([], 1, first_generation)
+            self.assertFalse(window.search_button.isEnabled())
+            start.call_args.args[0].signals.failed.emit("network error")
+            self.assertTrue(window.search_button.isEnabled())
+            warning.assert_called_once()
 
     def test_search_runs_while_cover_and_metadata_queues_are_busy_and_old_queued_covers_dropped(self):
         w=self.window;release=threading.Event();cover_busy=threading.Event();meta_busy=threading.Event();searched=threading.Event()
