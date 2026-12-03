@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFrame
+from PySide6.QtWidgets import QApplication
 
 from echoplay.models import Track
 from echoplay.storage import LibraryStore
@@ -238,19 +238,10 @@ class ExcelSearchCellTests(unittest.TestCase):
                         background = window._theme_colors()["panel"]
                         image = listing.viewport().grab().toImage()
                         self.assertEqual(image.pixelColor(column_x, 10).name(), background)
-                        self.assertEqual(image.pixelColor(column_x, 150).name(), border)
-                        self.assertEqual(image.pixelColor(10, 139).name(), border)
-                        item = next(iter(window.library_row_items.values()))
-                        window.toggle_library_pages(item)
-                        self.settle()
-                        expanded = listing.viewport().grab().toImage()
-                        self.assertEqual(expanded.pixelColor(column_x, 66).name(), background)
-                        self.assertEqual(expanded.pixelColor(column_x, 234).name(), border)
-                        self.assertEqual(expanded.pixelColor(10, 223).name(), border)
-                        window.toggle_library_pages(item)
-                        self.settle()
-                        collapsed = listing.viewport().grab().toImage()
-                        self.assertEqual(collapsed.pixelColor(column_x, 150).name(), border)
+                        self.assertEqual(listing.count(), 4)
+                        self.assertEqual(image.pixelColor(column_x, 205).name(), background)
+                        self.assertEqual(image.pixelColor(column_x, 235).name(), border)
+                        self.assertEqual(image.pixelColor(10, 251).name(), border)
                         window.library_filter.setText("no matching song")
                         window.refresh_library()
                         self.settle()
@@ -262,7 +253,7 @@ class ExcelSearchCellTests(unittest.TestCase):
                     finally:
                         window.close()
 
-    def test_library_details_align_with_merged_cells_on_startup_and_skin_switch(self):
+    def test_flat_library_rows_align_on_startup_resize_and_skin_switch(self):
         for theme in ("light", "dark"):
             with self.subTest(theme=theme), tempfile.TemporaryDirectory() as directory:
                 QSettings().setValue("appearance/skin", "excel")
@@ -283,47 +274,28 @@ class ExcelSearchCellTests(unittest.TestCase):
                         window._set_theme(theme)
                         window.resize(1280, 850)
                         window.show()
-                        item = next(iter(window.library_row_items.values()))
-                        window.toggle_library_pages(item)
+                        window.page_stack.setCurrentWidget(window.library_tab)
+                        listing = window.library_items
+                        self.assertEqual(listing.count(), 25)
+                        item = listing.item(0)
                         self.settle()
-                        self.assert_library_column_border(window)
-                        for _ in range(2):
-                            container = window.library_items.itemWidget(item)
-                            row = container.findChild(QFrame, "libraryTrackRow")
-                            panel = window.library_page_panels[id(item)]
-                            parts = window.library_page_lists[id(item)]
-                            self.assertEqual(row.height(), 56)
-                            self.assertEqual(panel.mapTo(container, QPoint()).y(), 56)
-                            indent = window.library_excel_layout.cellRect(2, 2).width()
-                            self.assertGreater(indent, 0)
-                            self.assertEqual(parts.mapTo(container, QPoint()).x(), indent)
-                            self.assertEqual(parts.mapTo(container, QPoint()).y(), 56)
-                            self.assertEqual(parts.width(), container.width() - indent)
-                            self.assertEqual(parts.height() % 28, 0)
-                            for index in range(5):
-                                self.assertEqual(parts.visualItemRect(parts.item(index)).top(), index * 28)
+                        initial_width = listing.visualItemRect(item).width()
+                        for width in (1280, 1450):
                             window._set_skin("default")
                             self.settle()
                             self.assertTrue(window.library_column_border.isHidden())
+                            window.resize(width, 850)
                             window._set_skin("excel")
                             self.settle()
                             self.assert_library_column_border(window)
-                        width = container.width()
-                        window.toggle_library_pages(item)
-                        window.toggle_library_pages(item)
-                        self.settle()
-                        self.assertEqual(container.width(), width)
-                        window.resize(1450, 900)
-                        self.settle()
-                        indent = window.library_excel_layout.cellRect(2, 2).width()
-                        self.assertEqual(parts.mapTo(container, QPoint()).x(), indent)
-                        self.assertEqual(parts.mapTo(container, QPoint()).y(), 56)
-                        self.assertEqual(parts.width(), container.width() - indent)
-                        self.assert_library_column_border(window)
-                        self.assertGreater(window.library_items.verticalScrollBar().maximum(), 0)
-                        self.assertGreater(parts.verticalScrollBar().maximum(), 0)
+                            self.assertGreaterEqual(listing.visualItemRect(item).width(), initial_width)
+                            for index in range(5):
+                                bounds = listing.visualItemRect(listing.item(index))
+                                self.assertEqual(bounds.top(), index * 56)
+                                self.assertEqual(bounds.height(), 56)
+                        self.assertGreater(listing.visualItemRect(item).width(), initial_width)
+                        self.assertGreater(listing.verticalScrollBar().maximum(), 0)
                         border = window._theme_colors()["border"]
-                        background = window._theme_colors()["panel"]
                         sidebar = window.library_playlist_list
                         self.assertGreater(sidebar.verticalScrollBar().maximum(), 0)
                         for offset in (0, 1, 13, 27, 41):
@@ -331,28 +303,13 @@ class ExcelSearchCellTests(unittest.TestCase):
                             self.settle()
                             sidebar_image = sidebar.viewport().grab().toImage()
                             for y in range(27 - offset % 28, sidebar_image.height(), 28):
-                                self.assertEqual(sidebar_image.pixelColor(10, y).name(), border,
-                                                 (theme, offset, y))
-                        for outer in (0, 13, 27):
-                            window.library_items.verticalScrollBar().setValue(outer)
-                            for inner in (0, 1, 13, 27, 41):
-                                parts.verticalScrollBar().setValue(inner)
-                                self.settle()
-                                self.assert_library_column_border(window)
-                                image = window.library_items.viewport().grab().toImage()
-                                top = panel.mapTo(window.library_items.viewport(), QPoint()).y()
-                                self.assertEqual(window.excel_row_header.property("searchScrollOffset"), outer)
-                                for local_y in range(panel.height() - 1):
-                                    y = top + local_y
-                                    if 0 <= y < image.height():
-                                        self.assertEqual(image.pixelColor(0, y).name(), border,
-                                                         (theme, outer, inner, "left edge", local_y))
-                                        is_border = (local_y + inner + 1) % 28 == 0
-                                        self.assertEqual(image.pixelColor(indent // 2, y).name(),
-                                                         border if is_border else background,
-                                                         (theme, outer, inner, local_y))
-                                        if is_border:
-                                            self.assertEqual(image.pixelColor(indent + 3, y).name(), border)
+                                self.assertEqual(sidebar_image.pixelColor(10, y).name(), border)
+                        for offset in (0, 13, 27):
+                            listing.verticalScrollBar().setValue(offset)
+                            self.settle()
+                            self.assert_library_column_border(window)
+                            self.assertEqual(window.excel_row_header.property("searchScrollOffset"), offset)
+                            self.assertEqual(listing.visualItemRect(item).top(), -offset)
                     finally:
                         window.close()
 
@@ -412,54 +369,38 @@ class ExcelSearchCellTests(unittest.TestCase):
                 finally:
                     window.close()
 
-    def test_filtered_collection_keeps_grid_in_unused_detail_rows(self):
+    def test_filtered_parts_leave_an_empty_worksheet_below_them(self):
         with tempfile.TemporaryDirectory() as directory:
             store = LibraryStore(Path(directory) / "library.db")
             for number in range(1, 21):
                 store.add(Track("BVcollection", "Collection", "Artist", "03:00", "", "",
                                 page_number=number, video_title="Collection",
                                 part_title=("Match " if number <= 2 else "Other ") + str(number)))
-            for number in range(12):
-                store.add(Track(f"BVextra{number}", f"Match extra {number}", "Artist", "03:00", "", "",
-                                is_standalone=True))
             with patch("echoplay.ui.main_window.load_session", return_value={}), \
                  patch.object(MainWindow, "_start_worker"):
                 window = MainWindow(store)
                 try:
                     window.page_stack.setCurrentWidget(window.library_tab)
                     window.show()
+                    window._set_skin("excel")
+                    window.library_filter.setText("Match")
+                    window.refresh_library()
+                    listing = window.library_items
+                    self.assertEqual(listing.count(), 2)
                     for theme in ("light", "dark"):
-                        window._set_skin("excel")
                         window._set_theme(theme)
-                        window.library_filter.setText("Match")
-                        window.refresh_library()
-                        item = next(item for item in window.library_row_items.values()
-                                    if item.data(Qt.ItemDataRole.UserRole).bvid == "BVcollection")
-                        parts = window.library_page_lists[id(item)]
                         for width in (973, 1280, 1501):
                             window.resize(width, 800)
                             self.settle()
-                            self.assertEqual(parts.count(), 2)
-                            self.assertEqual(parts.height(), 224)
-                            for offset in (0, 13, 27):
-                                window.library_items.verticalScrollBar().setValue(offset)
-                                self.settle()
-                                image = parts.viewport().grab().toImage()
-                                border = window._theme_colors()["border"]
-                                for y in range(83, image.height(), 28):
-                                    for x in (10, image.width() // 2, image.width() - 2):
-                                        self.assertEqual(image.pixelColor(x, y).name(), border,
-                                                         (theme, width, offset, x, y))
-                                for column in range(4, 10):
-                                    edge = window.library_excel_layout.cellRect(2, column).left()
-                                    x = parts.viewport().mapFrom(window.library_excel_view, QPoint(edge, 0)).x()
-                                    if 0 <= x < image.width():
-                                        for y in (60, 90, 120):
-                                            self.assertEqual(image.pixelColor(x, y).name(), border,
-                                                             (theme, width, offset, column, x, y))
-                                self.assertEqual(image.pixelColor(image.width() - 1, 10).name(), border)
-                        window._set_skin("default")
-                        self.settle()
-                        self.assertFalse(parts.property("excelCells"))
+                            viewport = listing.viewport()
+                            image = viewport.grab().toImage()
+                            border = window._theme_colors()["border"]
+                            for y in range(139, image.height(), 28):
+                                for x in (10, image.width() // 2, image.width() - 2):
+                                    self.assertEqual(image.pixelColor(x, y).name(), border)
+                            origin = listing.geometry().left() + viewport.geometry().left()
+                            for column in range(4, 10):
+                                edge = window.library_excel_layout.cellRect(2, column).left() - origin
+                                self.assertEqual(image.pixelColor(edge, 130).name(), border)
                 finally:
                     window.close()

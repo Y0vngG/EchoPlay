@@ -4,6 +4,7 @@ from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
     QPoint,
+    QRect,
     QRectF,
     QSize,
     QPropertyAnimation,
@@ -12,10 +13,11 @@ from PySide6.QtCore import (
     Property,
     Signal,
 )
-from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QRegion
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
+    QHBoxLayout,
     QPushButton,
     QToolButton,
     QStyle,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
+    QStyledItemDelegate,
     QWidget,
     QVBoxLayout,
 )
@@ -252,7 +255,7 @@ class ExcelLibraryGridLayout(QGridLayout):
         if button_cell is not None:
             # Include the preceding cell's one-pixel right border in the button.
             button = button_cell.widget()
-            if button is not None:
+            if button is not None and button.objectName() == "playlistAddButton":
                 button.setGeometry(self.cellRect(1, 1).adjusted(-1, 0, 0, 0))
                 button.raise_()
 
@@ -522,6 +525,17 @@ class ExcelLibraryListWidget(SmoothScrollListWidget):
     """Draw worksheet cells exclusively in space not occupied by song rows."""
 
     sheet_layout = None
+    active_track_id = None
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setItemDelegate(LibraryTrackDelegate(self))
+        self.setUniformItemSizes(True)
+
+    def set_active_track(self, track_id):
+        if track_id != self.active_track_id:
+            self.active_track_id = track_id
+            self.viewport().update()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -553,36 +567,50 @@ class ExcelLibraryListWidget(SmoothScrollListWidget):
         painter.end()
 
 
-class ExcelCollectionPageListWidget(SmoothScrollListWidget):
-    """Continue worksheet borders in unused space below filtered parts."""
-    sheet_reference = None
+class LibraryTrackDelegate(QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        if self.parent().property("excelCells"):
+            return QSize(0, 2 * ExcelSheetStack.cell_height)
+        return QSize(0, max(64, 2 * option.fontMetrics.height() + 14))
 
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        if not self.property("excelCells"):
-            return
-        viewport = self.viewport()
-        blank = QRegion(viewport.rect())
-        for index in range(self.count()):
-            blank -= QRegion(self.visualItemRect(self.item(index)))
-        painter = QPainter(viewport)
-        painter.setClipRegion(blank)
-        painter.fillRect(viewport.rect(), QColor(self.property("sheetColor")))
-        painter.setPen(QPen(QColor(self.property("gridColor")), 1))
-        height = ExcelSheetStack.cell_height
-        offset = self.verticalScrollBar().value()
-        for y in range(height - 1 - offset % height, viewport.height(), height):
-            painter.drawLine(0, y, viewport.width() - 1, y)
-        if self.sheet_reference is not None:
-            layout = self.sheet_reference.layout()
-            for column in range(3, 10):
-                edge = layout.cellRect(2, column).left()
-                x = viewport.mapFrom(self.sheet_reference, QPoint(edge, 0)).x()
-                painter.drawLine(x, 0, x, viewport.height() - 1)
-        # The details pane also owns its outer right edge, including filled rows.
-        painter.setClipping(False)
-        painter.drawLine(viewport.width() - 1, 0, viewport.width() - 1, viewport.height() - 1)
-        painter.end()
+    def paint(self, painter, option, index):
+        listing = self.parent()
+        track = index.data(Qt.ItemDataRole.UserRole)
+        rect = option.rect
+        palette = option.palette
+        excel = listing.property("excelCells")
+
+        painter.save()
+        painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+        if excel:
+            painter.fillRect(rect, QColor(listing.property("sheetColor")))
+        if option.state & QStyle.StateFlag.State_MouseOver:
+            painter.fillRect(rect, listing.property("rowHoverColor"))
+        if excel:
+            painter.setPen(QColor(listing.property("gridColor")))
+            painter.drawLine(rect.topLeft(), rect.bottomLeft())
+            painter.drawLine(rect.topRight(), rect.bottomRight())
+            painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+
+        if track.playlist_id == listing.active_track_id:
+            indicator = QRect(rect.left() + (1 if excel else 10), rect.top() + (rect.height() - 48) // 2, 3, 48)
+            painter.fillRect(indicator, palette.highlight())
+
+        line_height = ExcelSheetStack.cell_height if excel else option.fontMetrics.height() + 3
+        text_rect = QRect(rect.left() + (4 if excel else 19), rect.top() + (rect.height() - 2 * line_height) // 2,
+                          max(0, rect.width() - (5 if excel else 27)), line_height)
+        subtitle = "  ·  ".join(filter(None, (track.display_artist, track.duration)))
+        title_font = QFont(option.font)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        alignment = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        for text, font, color in ((track.title, title_font, palette.text().color()),
+                                  (subtitle, option.font, palette.placeholderText().color())):
+            painter.setFont(font)
+            painter.setPen(color)
+            elided = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, text_rect.width())
+            painter.drawText(text_rect, alignment, elided)
+            text_rect.translate(0, line_height)
+        painter.restore()
 
 
 class ExcelSearchListWidget(SmoothScrollListWidget):

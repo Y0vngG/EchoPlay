@@ -87,8 +87,8 @@ class LibraryWindowPopupTests(unittest.TestCase):
                 with patch("echoplay.ui.main_window.load_session", return_value={}):
                     window = MainWindow(store)
                 self.assertEqual(tracker.windows, [])
-                for badge in window.library_collection_badges.values():
-                    self.assertFalse(badge.isWindow())
+                for item in window.library_row_items.values():
+                    self.assertIsNone(window.library_items.itemWidget(item))
                 window.library_playlist_list.setCurrentRow(1)
                 window.library_playlist_list.setCurrentRow(0)
                 self.app.processEvents()

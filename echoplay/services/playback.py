@@ -30,8 +30,9 @@ from echoplay.services.wbi import mixin_key as _wbi_mixin_key, sign_query as _si
 
 
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
-VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
+PAGE_LIST_URL = "https://api.bilibili.com/x/player/pagelist"
 PLAY_URL = "https://api.bilibili.com/x/player/wbi/playurl"
+MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 8
 AUDIO_READ_TIMEOUT_SECONDS = 8
 AUDIO_DOWNLOAD_MAX_RETRIES = 4
@@ -287,14 +288,17 @@ def _is_retryable_audio_error(error: Exception) -> bool:
 
 
 def _get_json(opener, url: str, *, referer: str = "https://www.bilibili.com/",
-              cookies: dict[str, str] | None = None) -> dict:
+              cookies: dict[str, str] | None = None) -> dict | list:
     headers = {**WEB_HEADERS, "Referer": referer}
     if cookies:
         headers["Cookie"] = "; ".join(f"{key}={value}" for key, value in cookies.items())
     request = Request(url, headers=headers)
     try:
         with opener.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-            payload = json.loads(response.read(2 * 1024 * 1024 + 1).decode("utf-8"))
+            body = response.read(MAX_JSON_RESPONSE_BYTES + 1)
+        if len(body) > MAX_JSON_RESPONSE_BYTES:
+            raise RuntimeError("接口响应超过 2 MiB，无法读取。")
+        payload = json.loads(body.decode("utf-8"))
     except Exception as exc:
         raise RuntimeError(f"请求 B 站接口失败：{exc}") from exc
     if payload.get("code") != 0:
@@ -313,19 +317,23 @@ def resolve_audio_stream(
     opener = build_opener(HTTPCookieProcessor(CookieJar()))
     referer = track.page_url or "https://www.bilibili.com/"
 
-    # The view endpoint supplies the CID needed by the DASH play URL endpoint.
     cookies = cookies or {}
-    view = _get_json(opener, f"{VIEW_URL}?{urlencode({'bvid': track.bvid})}", referer=referer,
-                     cookies=cookies)
-    pages = view.get("pages") or []
     page_values = parse_qs(urlparse(track.page_url).query).get("p", [])
     try:
-        page_number = int(page_values[0]) if page_values else 1
+        page_number = int(page_values[0]) if page_values else track.page_number
     except ValueError as exc:
         raise RuntimeError("视频分 P 参数无效。") from exc
-    if page_number < 1 or page_number > len(pages):
+    if page_number < 1:
         raise RuntimeError("该视频分 P 不存在。")
-    page = pages[page_number - 1]
+
+    # Playback only needs the CID, so fetch the part list without full video details.
+    pages = _get_json(opener, f"{PAGE_LIST_URL}?{urlencode({'bvid': track.bvid})}",
+                      referer=referer, cookies=cookies)
+    if not isinstance(pages, list):
+        raise RuntimeError("B 站没有返回该视频的分 P 信息。")
+    page = next((part for part in pages if part.get("page") == page_number), None)
+    if page is None:
+        raise RuntimeError("该视频分 P 不存在。")
     if not page.get("cid"):
         raise RuntimeError("B 站没有返回该视频的分 P 信息。")
     cid = page["cid"]

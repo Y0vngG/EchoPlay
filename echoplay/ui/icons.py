@@ -191,6 +191,25 @@ def _make_control_icon(name: str, color: QColor) -> QIcon:
     elif name == "close":
         painter.drawLine(7, 7, 17, 17)
         painter.drawLine(17, 7, 7, 17)
+    elif name == "switch_view":
+        painter.drawLine(4, 8, 20, 8)
+        painter.drawLine(4, 16, 20, 16)
+        path.moveTo(16, 4)
+        path.lineTo(20, 8)
+        path.lineTo(16, 12)
+        path.moveTo(8, 12)
+        path.lineTo(4, 16)
+        path.lineTo(8, 20)
+        painter.drawPath(path)
+    elif name == "playback_queue":
+        painter.drawLine(4, 6, 20, 6)
+        painter.drawLine(4, 12, 19, 12)
+        painter.drawLine(4, 18, 11, 18)
+        path.moveTo(15, 15)
+        path.lineTo(21, 18)
+        path.lineTo(15, 21)
+        path.closeSubpath()
+        painter.fillPath(path, color)
     elif name == "history":
         painter.drawArc(4, 4, 16, 16, 135 * 16, -315 * 16)
         path.moveTo(3, 4)

@@ -1,5 +1,5 @@
 from http.cookiejar import CookieJar
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 import html
@@ -256,6 +256,8 @@ def search_videos(
             }
             query = sign_query(params, key, clean_values=False)
             data = _open_api_json(opener, f"{WBI_SEARCH_URL}?{query}", request_headers)
+            if "v_voucher" in data:
+                raise BilibiliError("B 站要求验证本次搜索请求，请稍后重试。")
     except HTTPError as exc:
         session.expires_at = 0
         if exc.code == 412:
@@ -263,6 +265,11 @@ def search_videos(
                 "B 站仍拦截了访客搜索请求（HTTP 412）。请稍后重试；此错误不代表需要登录。"
             ) from exc
         raise BilibiliError(f"B 站搜索请求失败：HTTP {exc.code}") from exc
+    except URLError as exc:
+        session.expires_at = 0
+        if isinstance(exc.reason, ConnectionRefusedError):
+            raise BilibiliError("无法连接 B 站搜索服务，请检查网络或系统代理后重试。") from exc
+        raise BilibiliError(f"请求 B 站搜索服务失败：{exc.reason}") from exc
     except BilibiliError:
         session.expires_at = 0
         raise
@@ -301,6 +308,8 @@ def _open_api_json(opener, url: str, headers: dict[str, str] | None = None) -> d
         if exc.code == 412:
             raise
         raise BilibiliError(f"B 站接口返回 HTTP {exc.code}") from exc
+    except URLError:
+        raise
     except Exception as exc:
         raise BilibiliError(f"请求 B 站搜索接口失败：{exc}") from exc
     if payload.get("code") != 0:
@@ -320,6 +329,8 @@ def _open_nav_data(opener, headers: dict[str, str] | None = None) -> dict:
         if exc.code == 412:
             raise
         raise BilibiliError(f"获取 B 站搜索签名信息失败：HTTP {exc.code}") from exc
+    except URLError:
+        raise
     except Exception as exc:
         raise BilibiliError(f"获取 B 站搜索签名信息失败：{exc}") from exc
     data = payload.get("data") or {}
