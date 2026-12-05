@@ -1,3 +1,4 @@
+from dataclasses import replace
 import os
 from pathlib import Path
 import tempfile
@@ -8,10 +9,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtGui import QColor
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFrame
 
 from echoplay.models import Track
+from echoplay.services.bilibili import fetch_video_pages
 from echoplay.storage import LibraryStore
 from echoplay.ui.main_window import MainWindow
 
@@ -64,6 +67,20 @@ class PlaybackQueueTests(unittest.TestCase):
         QTest.mouseClick(tracks.viewport(), Qt.MouseButton.LeftButton, pos=position)
         QTest.mouseDClick(tracks.viewport(), Qt.MouseButton.LeftButton, pos=position)
         self.app.processEvents()
+
+    def double_click_search_result(self, item):
+        self.window.search_nav_button.click()
+        self.double_click_result(item)
+
+    def double_click_result(self, item):
+        container = self.window.search_result_containers[id(item)]
+        row = container.layout().itemAt(0).widget()
+        QTest.mouseDClick(row, Qt.MouseButton.LeftButton, pos=row.rect().center())
+        self.app.processEvents()
+
+    def finish_current_track(self):
+        self.window.pending_play_id = None
+        self.window._on_media_status_changed(QMediaPlayer.MediaStatus.EndOfMedia)
 
     def test_same_button_opens_and_closes_the_queue_in_window_event_dispatch(self):
         button = self.window.playback_queue_button
@@ -183,6 +200,166 @@ class PlaybackQueueTests(unittest.TestCase):
         self.assertEqual(self.window.current_track, searched)
         self.assertEqual(self.queued_titles(), [])
 
+    def test_discover_collection_plays_parts_in_order_and_uses_the_same_queue(self):
+        result = Track("BVcollection", "Collection", "Artist", "9:00", "", "")
+        pages = [
+            replace(result, title=f"P{number}", page_number=number, part_title=title)
+            for number, title in ((3, ""), (1, "第一首"), (2, "第二首"))
+        ]
+        self.window._set_skin("excel")
+        self.window._append_search_results([result], 0)
+        item = self.window.results.item(0)
+        self.window._search_result_pages_prefetched(item, pages)
+        self.double_click_search_result(item)
+        self.open_queue()
+        self.assertEqual(self.window.current_track.title, "P1")
+        self.assertEqual(self.queued_titles(), ["P2", "P3", "P1"])
+        captions = ["第二首", "P3", "第一首"]
+        self.assertEqual([self.popup.tracks.item(i).text() for i in range(3)], captions)
+        self.assertEqual([self.popup.tracks.item(i).toolTip() for i in range(3)], captions)
+        for title in ("P2", "P3", "P1"):
+            self.finish_current_track()
+            self.assertEqual(self.window.current_track.title, title)
+
+        self.select_new_playlist("Browsing", [self.songs[3]])
+        self.window.refresh_library()
+        self.assertEqual(self.queued_titles(), ["P2", "P3", "P1"])
+        self.double_click_queue_row(1)
+        self.assertEqual(self.window.current_track.title, "P3")
+        self.assertEqual(self.queued_titles(), ["P1"])
+        self.finish_current_track()
+        self.assertEqual(self.window.current_track.title, "P1")
+        self.window.toggle_search_result_pages(item)
+        part_list = self.window.search_result_page_lists[id(item)]
+        part_list.itemDoubleClicked.emit(part_list.item(2))
+        self.assertEqual(self.window.current_track.title, "P2")
+        self.assertEqual(self.queued_titles(), ["P3", "P1", "P2"])
+
+    def test_discover_shuffle_waits_for_pages_and_keeps_a_full_round_in_sync(self):
+        result = Track("BVcollection", "Collection", "Artist", "9:00", "", "")
+        pages = [replace(result, title=f"P{number}", page_number=number) for number in (1, 2, 3)]
+        self.start_worker.reset_mock()
+        self.window._append_search_results([result], 0)
+        item = self.window.results.item(0)
+        self.window.playback_order_buttons["随机播放"].click()
+        self.double_click_search_result(item)
+        self.open_queue()
+        self.assertEqual(self.window.current_track, result)
+        fetches = [call.args[0] for call in self.start_worker.call_args_list
+                   if call.args[0].function is fetch_video_pages]
+        self.assertEqual(len(fetches), 1)
+        with patch("echoplay.ui.main_window.shuffle", side_effect=lambda ids: ids.reverse()):
+            self.window._clear_search_results()
+            fetches[0].signals.succeeded.emit(pages)
+            self.app.processEvents()
+            self.assertEqual(self.popup.mode_label.text(), "随机播放")
+            self.assertEqual(self.queued_titles(), ["P3", "P2"])
+            self.finish_current_track()
+            self.assertEqual(self.window.current_track.title, "P3")
+            self.assertEqual(self.queued_titles(), ["P2"])
+            self.finish_current_track()
+            self.assertEqual(self.window.current_track.title, "P2")
+            self.assertEqual(self.queued_titles(), ["P3", "P2", "P1"])
+            self.window._refresh_playback_queue_popup()
+            self.assertEqual(self.queued_titles(), ["P3", "P2", "P1"])
+            for title in ("P3", "P2", "P1"):
+                self.finish_current_track()
+                self.assertEqual(self.window.current_track.title, title)
+
+    def test_discover_advances_after_pages_arrive_if_the_first_part_already_ended(self):
+        result = Track("BVcollection", "Collection", "Artist", "0:05", "", "")
+        pages = [replace(result, title=f"P{number}", page_number=number) for number in (1, 2)]
+        self.window._append_search_results([result], 0)
+        item = self.window.results.item(0)
+        self.double_click_search_result(item)
+        self.window.active_play_id = result.playback_id
+        self.start_worker.reset_mock()
+        self.finish_current_track()
+        self.start_worker.assert_not_called()
+        with patch.object(QMediaPlayer, "mediaStatus", return_value=QMediaPlayer.MediaStatus.EndOfMedia):
+            self.window._search_result_pages_prefetched(item, pages)
+        self.assertEqual(self.window.current_track, pages[1])
+        self.start_worker.assert_called_once()
+
+    def test_discover_single_video_repeats_and_drops_metadata_for_older_requests(self):
+        single = Track("BVsingle", "Single", "Artist", "3:00", "", "")
+        older = replace(single, bvid="BVolder", title="Older collection")
+        self.window._append_search_results([older, single], 0)
+        first_item, second_item = (self.window.results.item(index) for index in range(2))
+        self.window._search_result_pages_prefetched(second_item, [single])
+        self.double_click_search_result(first_item)
+        self.double_click_search_result(second_item)
+        self.window._search_result_pages_prefetched(first_item, [older, replace(older, page_number=2)])
+        self.open_queue()
+        self.assertEqual(self.window.current_track, single)
+        for mode in ("列表循环", "随机播放"):
+            self.window.playback_order_buttons[mode].click()
+            self.assertEqual(self.popup.mode_label.text(), "单曲循环")
+            self.assertEqual(self.queued_titles(), ["Single"])
+            self.assertEqual(self.popup.tracks.item(0).text(), "Single")
+            self.start_worker.reset_mock()
+            self.finish_current_track()
+            self.start_worker.assert_called_once()
+            self.assertEqual(self.start_worker.call_args.args[0].args[0], single)
+            self.assertEqual(self.window.current_track, single)
+            self.assertTrue(self.window.playback_order_buttons[mode].isChecked())
+        self.double_click_queue_row(0)
+        self.assertEqual(self.queued_titles(), ["Single"])
+        self.play(self.songs[0])
+        self.assertEqual(self.popup.mode_label.text(), "随机播放")
+        self.assertCountEqual(self.queued_titles(), ["B", "C", "D"])
+        self.assertCountEqual([self.popup.tracks.item(i).text() for i in range(3)],
+                              ["B  ·  Artist", "C  ·  Artist", "D  ·  Artist"])
+
+    def test_history_collection_uses_the_recorded_part_and_the_shared_queue(self):
+        result = Track("BVhistory", "Collection", "Artist", "09:00", "", "")
+        pages = [replace(result, title=f"P{number}", page_number=number, part_title=f"第 {number} 首")
+                 for number in (1, 2, 3)]
+        self.store.record_playback(pages[1])
+        self.window.sidebar_history_button.click()
+        item = self.window.history_results.item(0)
+        self.double_click_result(item)
+        self.assertEqual(self.window.current_track, pages[1])
+        fetches = [call.args[0] for call in self.start_worker.call_args_list
+                   if call.args[0].function is fetch_video_pages]
+        self.assertEqual(len(fetches), 1)
+
+        self.open_queue()
+        self.assertEqual(self.queued_titles(), ["P2"])
+        fetches[0].signals.succeeded.emit(pages)
+        self.app.processEvents()
+        self.assertEqual(self.queued_titles(), ["P3", "P1", "P2"])
+        self.assertEqual(self.popup.tracks.item(0).text(), "第 3 首")
+        self.finish_current_track()
+        self.assertEqual(self.window.current_track, pages[2])
+
+        self.window.toggle_search_result_pages(item)
+        part_list = self.window.search_result_page_lists[id(item)]
+        part_list.itemDoubleClicked.emit(part_list.item(0))
+        self.assertEqual(self.window.current_track, pages[0])
+        with patch("echoplay.ui.main_window.shuffle", side_effect=lambda ids: ids.reverse()):
+            self.window.playback_order_buttons["随机播放"].click()
+            self.assertEqual(self.popup.mode_label.text(), "随机播放")
+            self.assertEqual(self.queued_titles(), ["P3", "P2"])
+            self.finish_current_track()
+            self.assertEqual(self.window.current_track, pages[2])
+            self.assertEqual(self.queued_titles(), ["P2"])
+
+    def test_history_single_video_keeps_repeating_instead_of_loading_library_tracks(self):
+        track = Track("BVhistory", "History song", "Artist", "03:00", "", "")
+        self.store.record_playback(track)
+        self.window.sidebar_history_button.click()
+        item = self.window.history_results.item(0)
+        self.window._search_result_pages_prefetched(item, [track])
+        self.window.playback_order_buttons["随机播放"].click()
+        self.double_click_result(item)
+        self.open_queue()
+        self.assertEqual(self.popup.mode_label.text(), "单曲循环")
+        self.assertEqual(self.queued_titles(), [track.title])
+        self.finish_current_track()
+        self.assertEqual(self.window.current_track, track)
+        self.assertEqual(self.queued_titles(), [track.title])
+
     def test_popup_sits_to_the_right_of_modes_and_list_loop_tracks_next_song(self):
         for skin in ("default", "excel"):
             self.window._set_skin(skin)
@@ -193,7 +370,11 @@ class PlaybackQueueTests(unittest.TestCase):
                 shuffle_button = self.window.playback_order_buttons["随机播放"]
                 self.assertGreater(button.geometry().left(), shuffle_button.geometry().right())
                 self.assertEqual(button.geometry().center().y(), shuffle_button.geometry().center().y())
-                self.assertEqual(button.size(), shuffle_button.size())
+                self.assertGreater(button.width(), shuffle_button.width())
+                if skin == "excel":
+                    self.assertEqual(button.height(), shuffle_button.height())
+                else:
+                    self.assertEqual(button.text(), "待播列表")
                 self.assertFalse(button.icon().isNull())
                 self.open_queue()
                 self.assertEqual(button.mapToGlobal(button.rect().topLeft()).y() - 6,

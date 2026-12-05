@@ -3,7 +3,12 @@ import ctypes
 import sys
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import (
+    QColor, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+    QRadialGradient,
+)
+
+WINDOW_CLOSE_RED = "#c42b1c"
 
 
 class _BitmapInfoHeader(ctypes.Structure):
@@ -168,8 +173,83 @@ def _asset_path(*parts: str) -> Path:
     return asset_root.joinpath(*parts)
 
 
+def _make_brand_logo(size: int, device_ratio: float, dark: bool) -> QPixmap:
+    pixel_size = round(size * device_ratio)
+    pixmap = QPixmap(pixel_size, pixel_size)
+    pixmap.setDevicePixelRatio(device_ratio)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    # Trace the foreground in app_icon.png's original coordinate system.
+    painter.scale(size / 1000, size / 1000)
+    painter.translate(-143, -105)
+
+    if dark:
+        note_colors = ("#528CE4", "#2D65BB", "#1A4185")
+        orbit_colors = ("#427ACD", "#2555A3", "#3D78CF")
+        satellite_colors = ("#6095E0", "#264E9E")
+    else:
+        note_colors = ("#36B7FF", "#169EF4", "#167BD8")
+        orbit_colors = ("#17A5F8", "#33B7FF", "#128CE9")
+        satellite_colors = ("#6FD0FF", "#158CE9")
+    note_fill = QLinearGradient(675, 270, 605, 950)
+    for position, color in zip((0.0, 0.5, 1.0), note_colors):
+        note_fill.setColorAt(position, QColor(color))
+    orbit_fill = QLinearGradient(210, 770, 1080, 480)
+    for position, color in zip((0.0, 0.55, 1.0), orbit_colors):
+        orbit_fill.setColorAt(position, QColor(color))
+    orbit_pen = QPen(orbit_fill, 24, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+
+    # The far side of the orbit passes behind the stem.
+    orbit = QPainterPath()
+    orbit.moveTo(1030, 610)
+    orbit.cubicTo(1122, 520, 1086, 456, 932, 453)
+    orbit.cubicTo(729, 446, 397, 550, 266, 665)
+    orbit.cubicTo(209, 714, 190, 744, 216, 777)
+    orbit.cubicTo(258, 832, 455, 834, 652, 777)
+    orbit.cubicTo(807, 736, 953, 675, 1030, 610)
+    orbit.closeSubpath()
+    painter.strokePath(orbit, orbit_pen)
+
+    note = QPainterPath()
+    note.moveTo(612, 681)
+    note.lineTo(637, 301)
+    note.cubicTo(639, 269, 663, 248, 694, 266)
+    note.cubicTo(732, 290, 783, 323, 823, 351)
+    note.cubicTo(877, 390, 908, 434, 911, 487)
+    note.cubicTo(914, 530, 901, 574, 882, 594)
+    note.cubicTo(872, 605, 865, 597, 862, 583)
+    note.cubicTo(853, 532, 822, 511, 787, 491)
+    note.lineTo(706, 458)
+    note.cubicTo(702, 456, 700, 457, 700, 462)
+    note.lineTo(684, 784)
+    note.cubicTo(679, 883, 627, 936, 551, 947)
+    note.cubicTo(477, 962, 409, 915, 405, 847)
+    note.cubicTo(400, 785, 443, 723, 506, 693)
+    note.cubicTo(543, 675, 582, 672, 612, 681)
+    note.closeSubpath()
+    painter.fillPath(note, note_fill)
+
+    # This segment brings the ring back in front of the note head.
+    near_orbit = QPainterPath()
+    near_orbit.moveTo(216, 777)
+    near_orbit.cubicTo(258, 832, 455, 834, 652, 777)
+    near_orbit.cubicTo(807, 736, 953, 675, 1030, 610)
+    painter.strokePath(near_orbit, orbit_pen)
+
+    satellite = QRadialGradient(1003, 591, 65)
+    satellite.setColorAt(0, QColor(satellite_colors[0]))
+    satellite.setColorAt(1, QColor(satellite_colors[1]))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(satellite)
+    painter.drawEllipse(974, 565, 92, 92)
+    painter.end()
+    return pixmap
+
+
 def _make_control_icon(name: str, color: QColor) -> QIcon:
-    pixmap = QPixmap(24, 24)
+    # The playlist action uses the same text inset as the list rows.
+    pixmap = QPixmap(28 if name == "playlist_add" else 24, 24)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -191,6 +271,45 @@ def _make_control_icon(name: str, color: QColor) -> QIcon:
     elif name == "close":
         painter.drawLine(7, 7, 17, 17)
         painter.drawLine(17, 7, 7, 17)
+    elif name.startswith("window_"):
+        painter.setPen(QPen(color, 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        if name == "window_minimize":
+            painter.drawLine(6, 12, 18, 12)
+        elif name == "window_maximize":
+            painter.drawRoundedRect(6, 6, 12, 12, 1, 1)
+        elif name == "window_restore":
+            painter.drawRect(5, 9, 10, 10)
+            path.moveTo(8, 6)
+            path.lineTo(18, 6)
+            path.lineTo(18, 16)
+            painter.drawPath(path)
+        elif name == "window_close":
+            painter.drawLine(6, 6, 18, 18)
+            painter.drawLine(18, 6, 6, 18)
+    elif name == "playlist_add":
+        painter.drawLine(5, 12, 19, 12)
+        painter.drawLine(12, 5, 12, 19)
+    elif name == "music_note":
+        painter.drawLine(9, 7, 18, 4)
+        painter.drawLine(9, 7, 9, 17)
+        painter.drawLine(18, 4, 18, 14)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawEllipse(3, 15, 7, 5)
+        painter.drawEllipse(12, 12, 7, 5)
+    elif name == "playlist":
+        painter.drawLine(3, 6, 20, 6)
+        painter.drawLine(8, 12, 15, 12)
+        painter.drawLine(8, 18, 12, 18)
+        painter.drawPoint(3, 12)
+        painter.drawPoint(3, 18)
+        painter.drawLine(20, 11, 20, 17)
+        painter.drawEllipse(16, 16, 4, 4)
+    elif name == "artist":
+        painter.drawEllipse(9, 4, 6, 6)
+        path.moveTo(5, 20)
+        path.cubicTo(5, 12, 19, 12, 19, 20)
+        painter.drawPath(path)
     elif name == "switch_view":
         painter.drawLine(4, 8, 20, 8)
         painter.drawLine(4, 16, 20, 16)

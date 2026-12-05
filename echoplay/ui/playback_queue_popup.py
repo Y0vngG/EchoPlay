@@ -1,4 +1,4 @@
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -51,16 +51,18 @@ class PlaybackQueuePopup(QFrame):
         layout.addWidget(self.empty_message)
         self.hide()
 
-    def set_queue(self, mode: str, tracks: list[Track]):
-        content = (mode, tuple(tracks))
+    def set_queue(self, mode: str, tracks: list[Track], *, titles: list[str] | None = None):
+        captions = tuple(titles) if titles is not None else tuple(
+            "  ·  ".join(filter(None, (track.title, track.display_artist))) for track in tracks
+        )
+        content = (mode, tuple(tracks), captions)
         if content == self._displayed_queue:
             return
         self._displayed_queue = content
         self.mode_label.setText(mode)
         self.tracks.clear()
         row_height = max(30, self.tracks.fontMetrics().height() + 12)
-        for track in tracks:
-            caption = "  ·  ".join(filter(None, (track.title, track.display_artist)))
+        for track, caption in zip(tracks, captions):
             item = QListWidgetItem(caption)
             item.setToolTip(caption)
             item.setData(Qt.ItemDataRole.UserRole, track)
@@ -82,6 +84,14 @@ class PlaybackQueuePopup(QFrame):
     def showEvent(self, event):
         QApplication.instance().installEventFilter(self)
         super().showEvent(event)
+        self.adjustSize()
+        self.move_above_button()
+        QTimer.singleShot(0, self, self.move_above_button)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.isVisible():
+            self.move_above_button()
 
     def hideEvent(self, event):
         QApplication.instance().removeEventFilter(self)

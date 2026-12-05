@@ -5,8 +5,10 @@ from PySide6.QtCore import QLibraryInfo, Qt, QUrl, Signal
 from PySide6.QtNetwork import QNetworkCookie
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QVBoxLayout
 import PySide6
+
+from echoplay.ui.widgets import OutlinedPushButton
 
 
 LOGIN_URL = "https://passport.bilibili.com/login"
@@ -123,9 +125,9 @@ class BilibiliLoginDialog(QDialog):
         layout.addWidget(self.browser, 1)
 
         buttons = QHBoxLayout()
-        self.reload_button = QPushButton("重新加载")
+        self.reload_button = OutlinedPushButton("重新加载")
         self.reload_button.clicked.connect(self.browser.reload)
-        cancel_button = QPushButton("取消")
+        cancel_button = OutlinedPushButton("取消")
         cancel_button.clicked.connect(self.reject)
         buttons.addWidget(self.reload_button)
         buttons.addWidget(cancel_button)

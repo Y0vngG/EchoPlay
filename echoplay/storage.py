@@ -8,6 +8,10 @@ import sqlite3
 from echoplay.models import Track
 
 
+SEARCH_HISTORY_LIMIT = 10
+PLAYBACK_HISTORY_LIMIT = 100
+
+
 _LIBRARY_SCHEMA = """CREATE TABLE library (
     bvid TEXT NOT NULL,
     page_number INTEGER NOT NULL DEFAULT 1,
@@ -163,7 +167,7 @@ class LibraryStore:
             connection.execute("DELETE FROM search_history WHERE keyword=?", (keyword,))
             connection.execute("INSERT INTO search_history (keyword) VALUES (?)", (keyword,))
             connection.execute("""DELETE FROM search_history WHERE id NOT IN
-                (SELECT id FROM search_history ORDER BY id DESC LIMIT 6)""")
+                (SELECT id FROM search_history ORDER BY id DESC LIMIT ?)""", (SEARCH_HISTORY_LIMIT,))
 
     def remove_search_keyword(self, keyword: str) -> None:
         with self._connect() as connection:
@@ -172,7 +176,7 @@ class LibraryStore:
     def list_search_history(self) -> list[str]:
         with self._connect() as connection:
             return [row[0] for row in connection.execute(
-                "SELECT keyword FROM search_history ORDER BY id DESC LIMIT 6")]
+                "SELECT keyword FROM search_history ORDER BY id DESC LIMIT ?", (SEARCH_HISTORY_LIMIT,))]
 
     def record_playback(self, track: Track) -> None:
         with self._connect() as connection:
@@ -182,12 +186,12 @@ class LibraryStore:
                 "INSERT INTO playback_history (bvid, page_number, payload) VALUES (?, ?, ?)",
                 (track.bvid, track.page_number, json.dumps(asdict(track), ensure_ascii=False)))
             connection.execute("""DELETE FROM playback_history WHERE id NOT IN
-                (SELECT id FROM playback_history ORDER BY id DESC LIMIT 50)""")
+                (SELECT id FROM playback_history ORDER BY id DESC LIMIT ?)""", (PLAYBACK_HISTORY_LIMIT,))
 
     def list_playback_history(self) -> list[Track]:
         with self._connect() as connection:
             return [Track(**json.loads(row[0])) for row in connection.execute(
-                "SELECT payload FROM playback_history ORDER BY id DESC LIMIT 50")]
+                "SELECT payload FROM playback_history ORDER BY id DESC LIMIT ?", (PLAYBACK_HISTORY_LIMIT,))]
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -254,6 +258,13 @@ class LibraryStore:
                     )
                     for track in tracks
                 ),
+            )
+
+    def update_cover_url(self, bvid: str, old_url: str, new_url: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE library SET cover_url = ? WHERE bvid = ? AND (cover_url = ? OR cover_url = '')",
+                (new_url, bvid, old_url),
             )
 
     def list_removed_pages(self, bvid: str) -> set[int]:

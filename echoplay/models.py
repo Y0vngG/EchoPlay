@@ -16,6 +16,7 @@ class Track:
     is_video_title_renamed: bool = False
     is_part_title_renamed: bool = False
     artist: str | None = None
+    page_count: int | None = None
 
     @property
     def display_artist(self) -> str:
