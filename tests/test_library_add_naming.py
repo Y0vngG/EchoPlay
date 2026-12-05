@@ -228,7 +228,7 @@ class LibraryAddNamingTests(unittest.TestCase):
                     self.assertEqual({p.artist for p in store.list_collection_tracks("BVmanual")},
                                      {"Manual collection artist"})
 
-                    standalone = replace(second, title=second.part_title, is_standalone=True)
+                    standalone = replace(second, bvid="BVstandalone", title=second.part_title, is_standalone=True)
 
                     def confirm_standalone(dialog):
                         self.assertEqual(dialog.title_input.text(), standalone.title)

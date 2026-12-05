@@ -167,23 +167,19 @@ class WindowsWindowFrame:
         # SWP_FRAMECHANGED recalculates the client area without moving the window.
         flags = 0x0020 | 0x0010 | 0x0004 | 0x0002 | 0x0001
         self.user32.SetWindowPos(handle, None, 0, 0, 0, 0, flags)
-        self._dwm = ctypes.WinDLL("dwmapi").DwmSetWindowAttribute
-        self._dwm.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
-        self._dwm.restype = wintypes.LONG
-        self.set_excel_borderless(self.window.skin == "excel")
+        set_attribute = ctypes.WinDLL("dwmapi").DwmSetWindowAttribute
+        set_attribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+        set_attribute.restype = wintypes.LONG
+        # Both skins use the same native frame. Windows handles rounding on restore.
+        corners = wintypes.DWORD(2)  # DWMWCP_ROUND
+        border = wintypes.DWORD(0xFFFFFFFF)  # DWMWA_COLOR_DEFAULT
+        set_attribute(handle, 33, ctypes.byref(corners), ctypes.sizeof(corners))  # DWMWA_WINDOW_CORNER_PREFERENCE
+        set_attribute(handle, 34, ctypes.byref(border), ctypes.sizeof(border))  # DWMWA_BORDER_COLOR
         self.window.resize(size)
 
     def restore_maximized(self):
         # Preserve Windows' saved restore bounds while Excel resizes its grid.
         self.user32.ShowWindow(int(self.window.winId()), self.SW_RESTORE)
-
-    def set_excel_borderless(self, enabled):
-        handle = int(self.window.winId())
-        # Keep the native resize hit targets while removing the visible DWM rim.
-        no_border = wintypes.DWORD(0xFFFFFFFE)  # DWMWA_COLOR_NONE
-        corners = wintypes.DWORD(1 if enabled else 0)  # DWMWCP_DONOTROUND / DEFAULT
-        self._dwm(handle, 34, ctypes.byref(no_border), ctypes.sizeof(no_border))
-        self._dwm(handle, 33, ctypes.byref(corners), ctypes.sizeof(corners))
 
     def handle_message(self, address):
         message = wintypes.MSG.from_address(int(address))

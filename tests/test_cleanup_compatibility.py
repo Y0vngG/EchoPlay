@@ -7,6 +7,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs
 
 from echoplay.services.wbi import mixin_key, sign_query
+from echoplay.models import Track
 from echoplay.storage import LibraryStore
 
 
@@ -30,6 +31,52 @@ class SigningCompatibilityTests(unittest.TestCase):
 
 
 class LibraryMigrationCompatibilityTests(unittest.TestCase):
+    def test_old_duplicate_pages_merge_without_losing_playlist_membership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "library.db"
+            store = LibraryStore(path)
+            page = Track("BV1", "Video", "Uploader", "03:00", "", "", page_number=2, part_title="Part two")
+            standalone = Track("BV1", "My title", "Uploader", "03:00", "", "", page_number=2,
+                               is_standalone=True, artist="My artist")
+            store.add_tracks([page, standalone])
+            shared = store.create_playlist("Shared")
+            standalone_only = store.create_playlist("Standalone only")
+            store.add_tracks_to_playlist(shared, [page, standalone])
+            store.add_track_to_playlist(standalone_only, standalone)
+            with closing(sqlite3.connect(path)) as connection:
+                connection.execute("PRAGMA user_version = 0")
+
+            migrated = LibraryStore(path)
+            saved, = migrated.list_tracks()
+            self.assertEqual(saved.playlist_id, page.playlist_id)
+            self.assertEqual((saved.part_title, saved.artist), (standalone.title, standalone.artist))
+            self.assertEqual(migrated.list_playlist_tracks(shared), [saved])
+            self.assertEqual(migrated.list_playlist_tracks(standalone_only), [saved])
+            self.assertEqual(LibraryStore(path).list_tracks(), [saved])
+
+    def test_failed_migration_leaves_original_library_available_for_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "library.db"
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("""CREATE TABLE library (
+                    bvid TEXT PRIMARY KEY, title TEXT, author TEXT, duration TEXT,
+                    cover_url TEXT, page_url TEXT, added_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )""")
+                connection.execute(
+                    "INSERT INTO library VALUES ('BV1', 'Original', NULL, '03:00', '', '', CURRENT_TIMESTAMP)"
+                )
+
+            with self.assertRaises(sqlite3.IntegrityError):
+                LibraryStore(path)
+
+            with closing(sqlite3.connect(path)) as connection, connection:
+                tables = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+                self.assertEqual(tables, [("library",)])
+                connection.execute("UPDATE library SET author = 'Artist' WHERE bvid = 'BV1'")
+
+            self.assertEqual([(track.title, track.author) for track in LibraryStore(path).list_tracks()],
+                             [("Original", "Artist")])
+
     def test_old_libraries_keep_data_and_playlist_relations(self):
         common = """bvid TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL,
                     duration TEXT NOT NULL, cover_url TEXT NOT NULL, page_url TEXT NOT NULL,

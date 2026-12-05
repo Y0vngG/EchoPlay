@@ -11,10 +11,70 @@ from PySide6.QtTest import QTest
 from echoplay.models import Track
 from echoplay.storage import LibraryStore
 from echoplay.ui.main_window import MainWindow
+from echoplay.ui.library_add_dialog import LibraryNameSelection
 from echoplay.ui.widgets import AddToLibraryButton
 
 
 class SavedButtonTests(unittest.TestCase):
+    def test_collection_button_requires_all_pages_and_merges_a_saved_part(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            store = LibraryStore(path / "library.db")
+            playlist = store.create_playlist("Favorites")
+            result = Track("BVcollection", "Collection", "Author", "03:00", "", "")
+            first = replace(result, part_title="One", page_count=2)
+            second = replace(first, page_number=2, part_title="Two")
+            standalone = replace(first, is_standalone=True)
+            settings = QSettings(str(path / "settings.ini"), QSettings.Format.IniFormat)
+            with (
+                patch("echoplay.ui.main_window.QSettings", return_value=settings),
+                patch("echoplay.ui.main_window.load_session", return_value={}),
+                patch.object(MainWindow, "_start_worker"),
+                patch.object(MainWindow, "_select_library_names") as names,
+            ):
+                window = MainWindow(store)
+                try:
+                    names.return_value = LibraryNameSelection("My first page", "My artist", False, True, False)
+                    window.add_to_library(standalone)
+                    saved = store.get_track(standalone)
+                    store.add_track_to_playlist(playlist, saved)
+                    window._append_search_results([result], 0)
+                    item = window.results.item(0)
+                    button = window.search_result_containers[id(item)].findChild(AddToLibraryButton)
+                    self.assertEqual(button.text(), "+")
+                    window._remember_video_pages([first, second])
+                    self.assertEqual(button.text(), "+")
+
+                    standalone_second = replace(second, is_standalone=True)
+                    store.add(standalone_second)
+                    window.refresh_library()
+                    self.assertEqual(button.text(), "✔")
+                    store.remove(*standalone_second.playlist_id)
+                    window.refresh_library()
+                    self.assertEqual(button.text(), "+")
+
+                    names.return_value = LibraryNameSelection("Collection name", "", False, False, False)
+                    button.click()
+                    self.assertEqual(button.text(), "✔")
+                    self.assertFalse(button.isEnabled())
+                    self.assertEqual(set(store.saved_playlist_ids()), {first.playlist_id, second.playlist_id})
+                    migrated = store.get_track(first)
+                    self.assertEqual((migrated.part_title, migrated.artist), (saved.title, saved.artist))
+                    self.assertEqual(store.list_playlist_tracks(playlist), [migrated])
+
+                    window.add_to_library(standalone)
+                    self.assertFalse(store.contains(standalone))
+                    store.remove_library_page(second.bvid, second.page_number)
+                    window.refresh_library()
+                    self.assertTrue(button.isEnabled())
+                    self.assertEqual(button.text(), "+")
+                    button.click()
+                    self.assertEqual(button.text(), "✔")
+                    self.assertEqual(set(store.saved_playlist_ids()), {first.playlist_id, second.playlist_id})
+                finally:
+                    window.close()
+
     def test_saved_state_add_remove_size_and_disabled_click_in_all_views(self):
         app=QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as directory:

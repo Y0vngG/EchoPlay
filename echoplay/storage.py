@@ -37,6 +37,15 @@ _TRACK_COLUMNS = """library.bvid, library.title, library.author, library.duratio
 _TRACK_FILTER = """(library.title LIKE ? OR library.author LIKE ? OR library.part_title LIKE ?
     OR library.video_title LIKE ? OR library.artist LIKE ?)"""
 _ARTIST_NAME = "TRIM(COALESCE(artist, author))"
+_PLAYLIST_LIBRARY = """playlist_tracks JOIN library
+    USING (bvid, page_number, is_standalone)"""
+_LIBRARY_COLUMN_ADDITIONS = {
+    "part_title": "TEXT NOT NULL DEFAULT ''",
+    "video_title": "TEXT NOT NULL DEFAULT ''",
+    "is_video_title_renamed": "INTEGER NOT NULL DEFAULT 0",
+    "is_part_title_renamed": "INTEGER NOT NULL DEFAULT 0",
+    "artist": "TEXT",
+}
 
 
 def _track_from_row(row) -> Track:
@@ -57,67 +66,31 @@ class LibraryStore:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             columns = {
                 row[1] for row in connection.execute("PRAGMA table_info(library)")
             }
             if not columns:
                 connection.execute(_LIBRARY_SCHEMA)
-            elif "page_number" not in columns:
+            elif not {"page_number", "is_standalone"} <= columns:
                 connection.execute("ALTER TABLE library RENAME TO library_legacy")
                 connection.execute(_LIBRARY_SCHEMA)
-                connection.execute(
-                    """INSERT INTO library (
-                        bvid, page_number, title, author, duration,
-                        cover_url, page_url, added_at
-                    )
-                    SELECT bvid, 1, title, author, duration,
-                           cover_url, page_url, added_at
-                    FROM library_legacy"""
-                )
-                connection.execute("DROP TABLE library_legacy")
-            elif "is_standalone" not in columns:
-                connection.execute("ALTER TABLE library RENAME TO library_legacy")
-                connection.execute(_LIBRARY_SCHEMA)
+                page_number = "page_number" if "page_number" in columns else "1"
                 part_title = "part_title" if "part_title" in columns else "''"
                 connection.execute(
                     f"""INSERT INTO library (
                         bvid, page_number, title, part_title, author, duration,
-                        cover_url, page_url, added_at, is_standalone
+                        cover_url, page_url, added_at
                     )
-                    SELECT bvid, page_number, title, {part_title}, author, duration,
-                           cover_url, page_url, added_at, 0
+                    SELECT bvid, {page_number}, title, {part_title}, author, duration,
+                           cover_url, page_url, added_at
                     FROM library_legacy"""
                 )
                 connection.execute("DROP TABLE library_legacy")
-            elif "part_title" not in columns:
-                connection.execute(
-                    "ALTER TABLE library ADD COLUMN part_title TEXT NOT NULL DEFAULT ''"
-                )
-            columns = {
-                row[1] for row in connection.execute("PRAGMA table_info(library)")
-            }
-            if "video_title" not in columns:
-                connection.execute(
-                    "ALTER TABLE library ADD COLUMN video_title TEXT NOT NULL DEFAULT ''"
-                )
-            columns = {
-                row[1] for row in connection.execute("PRAGMA table_info(library)")
-            }
-            if "is_video_title_renamed" not in columns:
-                connection.execute(
-                    """ALTER TABLE library ADD COLUMN is_video_title_renamed
-                       INTEGER NOT NULL DEFAULT 0"""
-                )
-            columns = {
-                row[1] for row in connection.execute("PRAGMA table_info(library)")
-            }
-            if "is_part_title_renamed" not in columns:
-                connection.execute(
-                    """ALTER TABLE library ADD COLUMN is_part_title_renamed
-                       INTEGER NOT NULL DEFAULT 0"""
-                )
-            if "artist" not in columns:
-                connection.execute("ALTER TABLE library ADD COLUMN artist TEXT")
+            else:
+                for name, definition in _LIBRARY_COLUMN_ADDITIONS.items():
+                    if name not in columns:
+                        connection.execute(f"ALTER TABLE library ADD COLUMN {name} {definition}")
             connection.execute(
                 f"CREATE INDEX IF NOT EXISTS library_artist_added ON library ({_ARTIST_NAME}, added_at DESC)"
             )
@@ -158,6 +131,18 @@ class LibraryStore:
                         ON DELETE CASCADE
                 )"""
             )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS playlist_tracks_by_track
+                   ON playlist_tracks (bvid, page_number, is_standalone)"""
+            )
+            if connection.execute("PRAGMA user_version").fetchone()[0] == 0:
+                duplicate_pages = connection.execute(
+                    """SELECT standalone.bvid, standalone.page_number
+                       FROM library AS standalone JOIN library AS collection USING (bvid, page_number)
+                       WHERE standalone.is_standalone = 1 AND collection.is_standalone = 0"""
+                ).fetchall()
+                self._merge_standalone_pages(connection, duplicate_pages)
+                connection.execute("PRAGMA user_version = 1")
 
     def record_search(self, keyword: str) -> None:
         keyword = keyword.strip()
@@ -259,6 +244,37 @@ class LibraryStore:
                     for track in tracks
                 ),
             )
+            if restore_pages and len(tracks) > 1:
+                included = {track.page_number for track in tracks if not track.is_standalone}
+                standalone = connection.execute(
+                    "SELECT bvid, page_number FROM library WHERE bvid = ? AND is_standalone = 1",
+                    (tracks[0].bvid,),
+                )
+                self._merge_standalone_pages(connection, [(bvid, page) for bvid, page in standalone if page in included])
+
+    @staticmethod
+    def _merge_standalone_pages(connection: sqlite3.Connection, keys: list[tuple[str, int]]) -> None:
+        connection.executemany(
+            """UPDATE library AS collection
+               SET title = standalone.title, part_title = standalone.title,
+                   is_part_title_renamed = 1, artist = COALESCE(standalone.artist, collection.artist),
+                   added_at = standalone.added_at
+               FROM library AS standalone
+               WHERE collection.bvid = ? AND collection.page_number = ? AND collection.is_standalone = 0
+                 AND standalone.bvid = collection.bvid AND standalone.page_number = collection.page_number
+                 AND standalone.is_standalone = 1""",
+            keys,
+        )
+        connection.executemany(
+            """INSERT OR IGNORE INTO playlist_tracks (playlist_id, bvid, page_number, is_standalone)
+               SELECT playlist_id, bvid, page_number, 0 FROM playlist_tracks
+               WHERE bvid = ? AND page_number = ? AND is_standalone = 1""",
+            keys,
+        )
+        connection.executemany(
+            "DELETE FROM library WHERE bvid = ? AND page_number = ? AND is_standalone = 1",
+            keys,
+        )
 
     def update_cover_url(self, bvid: str, old_url: str, new_url: str) -> None:
         with self._connect() as connection:
@@ -272,8 +288,8 @@ class LibraryStore:
             rows = connection.execute(
                 "SELECT page_number FROM removed_library_pages WHERE bvid = ?",
                 (bvid,),
-            ).fetchall()
-        return {row[0] for row in rows}
+            )
+            return {page for (page,) in rows}
 
     def list_collection_bvids(self) -> set[str]:
         # A removed part can be the only evidence that a remaining P1 belongs to a collection.
@@ -370,25 +386,14 @@ class LibraryStore:
         return _track_from_row(row) if row is not None else None
 
     def list_collection_tracks(self, bvid: str) -> list[Track]:
-        with self._connect() as connection:
-            rows = connection.execute(
-                f"""SELECT {_TRACK_COLUMNS} FROM library
-                    WHERE bvid = ? AND is_standalone = 0 ORDER BY added_at DESC""",
-                (bvid,),
-            ).fetchall()
-        return [_track_from_row(row) for row in rows]
+        return self._list_tracks("library", "bvid = ? AND is_standalone = 0", (bvid,))
 
     def list_artists(self) -> list[str]:
         with self._connect() as connection:
             return [name for (name,) in connection.execute(f"SELECT DISTINCT {_ARTIST_NAME} FROM library")]
 
     def list_artist_tracks(self, artist: str) -> list[Track]:
-        with self._connect() as connection:
-            rows = connection.execute(
-                f"SELECT {_TRACK_COLUMNS} FROM library WHERE {_ARTIST_NAME} = ? ORDER BY added_at DESC",
-                (artist,),
-            ).fetchall()
-        return [_track_from_row(row) for row in rows]
+        return self._list_tracks("library", f"{_ARTIST_NAME} = ?", (artist,))
 
     def count_artist_tracks(self, artist: str) -> int:
         with self._connect() as connection:
@@ -397,14 +402,7 @@ class LibraryStore:
             ).fetchone()[0]
 
     def list_tracks(self, query: str = "") -> list[Track]:
-        condition = f"WHERE {_TRACK_FILTER}" if query else ""
-        parameters = (f"%{query}%",) * 5 if query else ()
-        with self._connect() as connection:
-            rows = connection.execute(
-                f"SELECT {_TRACK_COLUMNS} FROM library {condition} ORDER BY added_at DESC",
-                parameters,
-            ).fetchall()
-        return [_track_from_row(row) for row in rows]
+        return self._list_tracks("library", query=query)
 
     def count_tracks(self, playlist_id: int | None = None) -> int:
         """Count saved audio without constructing or sorting Track objects."""
@@ -412,17 +410,21 @@ class LibraryStore:
             if playlist_id is None:
                 return connection.execute("SELECT COUNT(*) FROM library").fetchone()[0]
             return connection.execute(
-                """SELECT COUNT(*) FROM playlist_tracks AS p
-                   JOIN library AS l ON l.bvid = p.bvid
-                     AND l.page_number = p.page_number
-                     AND l.is_standalone = p.is_standalone
-                   WHERE p.playlist_id = ?""",
+                f"SELECT COUNT(*) FROM {_PLAYLIST_LIBRARY} WHERE playlist_id = ?",
                 (playlist_id,),
             ).fetchone()[0]
 
     def saved_track_ids(self) -> set[tuple[str, int]]:
         with self._connect() as connection:
             return set(connection.execute("SELECT bvid, page_number FROM library"))
+
+    def saved_playlist_ids(self, bvid: str | None = None) -> set[tuple[str, int, bool]]:
+        with self._connect() as connection:
+            if bvid is None:
+                return set(connection.execute("SELECT bvid, page_number, is_standalone FROM library"))
+            return set(connection.execute(
+                "SELECT bvid, page_number, is_standalone FROM library WHERE bvid = ?", (bvid,)
+            ))
 
     def contains(self, track: Track) -> bool:
         with self._connect() as connection:
@@ -489,20 +491,19 @@ class LibraryStore:
     def list_playlist_tracks(
         self, playlist_id: int, query: str = ""
     ) -> list[Track]:
-        condition = f"AND {_TRACK_FILTER}" if query else ""
-        parameters = (playlist_id,)
+        return self._list_tracks(_PLAYLIST_LIBRARY, "playlist_id = ?", (playlist_id,), query=query)
+
+    def _list_tracks(
+        self, source: str, condition: str = "", parameters: tuple = (), *, query: str = ""
+    ) -> list[Track]:
         if query:
+            condition = f"{condition} AND {_TRACK_FILTER}" if condition else _TRACK_FILTER
             parameters += (f"%{query}%",) * 5
+        where = f"WHERE {condition}" if condition else ""
         with self._connect() as connection:
             rows = connection.execute(
-                f"""SELECT {_TRACK_COLUMNS}
-                   FROM playlist_tracks
-                   JOIN library
-                     ON library.bvid = playlist_tracks.bvid
-                    AND library.page_number = playlist_tracks.page_number
-                    AND library.is_standalone = playlist_tracks.is_standalone
-                   WHERE playlist_tracks.playlist_id = ? {condition}
+                f"""SELECT {_TRACK_COLUMNS} FROM {source} {where}
                    ORDER BY library.added_at DESC""",
                 parameters,
-            ).fetchall()
-        return [_track_from_row(row) for row in rows]
+            )
+            return [_track_from_row(row) for row in rows]

@@ -2,7 +2,7 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication, QSizePolicy
 
-from echoplay.ui.widgets import ExcelSheetStack, SearchResultRow
+from echoplay.ui.widgets import ExcelSheetStack
 from echoplay.ui.icons import WINDOW_CLOSE_RED, _make_control_icon
 
 
@@ -974,7 +974,6 @@ class ThemeMixin:
         self.library_columns.update()
         for item_id, item in self.search_result_row_items.items():
             container = self.search_result_containers[item_id]
-            container.findChild(SearchResultRow).set_excel(excel)
             container.set_excel(excel, colors["border"])
             if search_layout_changed:
                 container.layout().setSpacing(0 if excel else 6)

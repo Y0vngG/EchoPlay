@@ -2105,9 +2105,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self._window_layout.insertWidget(0, title_bar)
             self.excel_ribbon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         title_bar.show()
-        frame = getattr(self, "_windows_frame", None)
-        if frame is not None:
-            frame.set_excel_borderless(excel)
 
     def _position_excel_caption(self):
         title_bar = self.window_title_bar
@@ -3064,6 +3061,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.results.addItem(marker)
 
     def _append_search_results(self, tracks, page: int, *, history: bool = False):
+        excel = self.skin == "excel"
+        border = self._theme_colors()["border"]
         listing = self.history_results if history else self.results
         excel_view = self.excel_history_view if history else self.excel_search_view
         cover_labels = self.history_cover_labels if history else self.cover_labels
@@ -3071,22 +3070,17 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         epoch = self._history_result_epoch if history else self._result_epoch
         if tracks and page and not history:
             self._append_search_marker(f"— 第 {page} 页 —")
-        saved_ids = self.store.saved_track_ids()
+        saved_ids = self.store.saved_playlist_ids()
         cached_covers = {}
+        add_options = {"from_history": True} if history else {}
         history_collections = {
             track.bvid for track in tracks
             if not track.is_standalone and (track.page_number > 1 or (track.page_count or 0) > 1)
         } if history else set()
+        row_size = QSize(0, 2 * ExcelSheetStack.cell_height if excel else 80)
         for track in tracks:
             item = QListWidgetItem()
-            item.setSizeHint(
-                QSize(
-                    0,
-                    2 * ExcelSheetStack.cell_height
-                    if self.skin == "excel"
-                    else 80,
-                )
-            )
+            item.setSizeHint(row_size)
             item.setData(Qt.ItemDataRole.UserRole, track)
             listing.addItem(item)
 
@@ -3094,18 +3088,16 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             container.setObjectName("searchResultContainer")
             container_layout = QVBoxLayout(container)
             container_layout.setContentsMargins(0, 0, 0, 0)
-            container_layout.setSpacing(0 if self.skin == "excel" else 6)
+            container_layout.setSpacing(0 if excel else 6)
             row = SearchResultRow(container)
             row.setObjectName("searchResultRow")
             row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(10, 6, 8, 6)
             indicator = QFrame()
             indicator.setFixedSize(3, 42)
             indicator.setStyleSheet("background-color: transparent;")
             self.search_result_play_indicators[id(item)] = indicator
             cover = QLabel("加载封面")
             cover.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            cover.setFixedSize(104, 58)
             cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
             cover.setObjectName("coverPlaceholder")
             cover_labels.setdefault(track.bvid, []).append(cover)
@@ -3113,8 +3105,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             title_row = QHBoxLayout()
             title = QLabel(track.title)
             title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            title.setWordWrap(True)
-            title.setStyleSheet("font-weight: 600;")
             collection_badge = self._make_collection_badge(row)
             pages = self._cached_video_pages(track.bvid)
             if pages is not None and not track.is_standalone:
@@ -3137,11 +3127,10 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             info_layout.addWidget(metadata)
             add_button = AddToLibraryButton("+")
             add_button.installEventFilter(self.button_pointer_state)
-            add_button.set_in_library(self._result_is_saved(track, saved_ids, history, has_collection))
-            if history:
-                add_button.clicked.connect(lambda checked=False, item=track: self.add_to_library(item, from_history=True))
-            else:
-                add_button.clicked.connect(lambda checked=False, item=track: self.add_to_library(item))
+            add_button.set_in_library(self._result_is_saved(track, saved_ids, has_collection, pages))
+            add_button.clicked.connect(
+                lambda _checked=False, item=track: self.add_to_library(item, **add_options)
+            )
             row_layout.addWidget(indicator)
             row_layout.addWidget(cover)
             row_layout.addLayout(info_layout, 1)
@@ -3178,8 +3167,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             container_layout.addWidget(page_panel)
             row.bind_controls(excel_view, cover, title, metadata,
                               collection_badge, indicator, add_button, page_panel)
-            row.set_excel(self.skin == "excel")
-            container.set_excel(self.skin == "excel", self._theme_colors()["border"])
+            container.set_excel(excel, border)
             self.search_result_containers[id(item)] = container
             self.search_result_page_panels[id(item)] = page_panel
             self.search_result_page_lists[id(item)] = page_list
@@ -3206,7 +3194,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         for result in cached_covers.items():
             self._cover_loaded(result, history=history)
         if not history:
-            self.search_status.setVisible(self.skin != "excel" or not listing.count())
+            self.search_status.setVisible(not excel or not listing.count())
         listing.viewport().update()
         self._update_library_playing_indicator()
         self._search_page_prefetch_timer.start()
@@ -3466,18 +3454,19 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._video_pages_cache.move_to_end(bvid)
         if len(self._video_pages_cache) > 128:
             self._video_pages_cache.popitem(last=False)
+        saved_ids = None
+        has_collection = len(pages) > 1
         for item_id, candidate in self.search_result_row_items.items():
             track = candidate.data(Qt.ItemDataRole.UserRole)
             if track.bvid != bvid or track.is_standalone:
                 continue
+            if saved_ids is None:
+                saved_ids = self.store.saved_playlist_ids(bvid)
             self.search_result_pages[item_id] = pages
             badge = self.search_result_collection_badges[item_id]
-            has_collection = len(pages) > 1
             badge.setProperty("hasPages", has_collection)
             badge.setVisible(has_collection)
-            if (has_collection and candidate.listWidget() is self.history_results
-                    and bvid not in self.library_collection_bvids):
-                self.search_result_containers[item_id].findChild(AddToLibraryButton).set_in_library(False)
+            self._update_result_saved_button(item_id, track, saved_ids)
             self._complete_result_playback_pages(candidate, pages)
 
     def _start_search_page_prefetch(self, item: QListWidgetItem):
@@ -3758,14 +3747,24 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             len(cached_pages) > 1 if cached_pages is not None else track.page_count != 1
         )
         try:
-            already_saved = self.store.contains(track)
+            saved_ids = self.store.saved_playlist_ids(track.bvid)
         except sqlite3.Error:
             logging.getLogger("echoplay.library").exception("Could not look up track %s", track.bvid)
             report(f"添加失败：{track.title}")
             return
+        has_collection = not track.is_standalone and (
+            len(cached_pages) > 1 if cached_pages is not None else
+            (track.page_count or 0) > 1 or track.bvid in self.library_collection_bvids
+        )
+        existing_ids = {key for key in saved_ids if not key[2]} if has_collection else saved_ids
+        already_saved = self._result_is_saved(track, existing_ids, has_collection, cached_pages)
         if already_saved and not allow_collection:
             if not from_url and selected_playlist_id is not None:
-                self._add_library_track_to_playlist(selected_playlist_id, track, whole_video=True)
+                if track.is_standalone and track.playlist_id not in saved_ids:
+                    track = replace(track, is_standalone=False)
+                    self._add_library_track_to_playlist(selected_playlist_id, track)
+                else:
+                    self._add_library_track_to_playlist(selected_playlist_id, track, whole_video=True)
             else:
                 report("曲库中已存在。")
             return
@@ -3907,7 +3906,13 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         title = first.video_title if len(tracks) > 1 else first.title
         restore_pages = not first.is_standalone and first.page_number == 1
         try:
-            self.store.add_tracks(tracks, restore_pages=restore_pages)
+            collection_page = self.store.get_track(replace(first, is_standalone=False)) if first.is_standalone else None
+            if collection_page is not None:
+                first = collection_page
+                if selected_playlist_id is None:
+                    return "曲库中已存在。"
+            else:
+                self.store.add_tracks(tracks, restore_pages=restore_pages)
         except sqlite3.Error:
             logging.getLogger("echoplay.library").exception(
                 "Could not add track %s to the library", first.bvid
@@ -3933,21 +3938,32 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _sync_search_library_buttons(self):
         if not self.search_result_row_items:
             return
-        saved_ids = self.store.saved_track_ids()
+        saved_ids = self.store.saved_playlist_ids()
         for item_id, item in self.search_result_row_items.items():
-            track = item.data(Qt.ItemDataRole.UserRole)
-            container = self.search_result_containers.get(item_id)
-            button = container.findChild(AddToLibraryButton) if container is not None else None
-            if button is not None:
-                badge = self.search_result_collection_badges[item_id]
-                button.set_in_library(self._result_is_saved(
-                    track, saved_ids, item.listWidget() is self.history_results, badge.property("hasPages"),
-                ))
+            self._update_result_saved_button(item_id, item.data(Qt.ItemDataRole.UserRole), saved_ids)
 
-    def _result_is_saved(self, track, saved_ids, history, has_collection):
-        return track.track_id in saved_ids and (
-            not history or not has_collection or track.bvid in self.library_collection_bvids
-        )
+    def _update_result_saved_button(self, item_id, track, saved_ids):
+        container = self.search_result_containers[item_id]
+        button = container.findChild(AddToLibraryButton)
+        badge = self.search_result_collection_badges[item_id]
+        button.set_in_library(self._result_is_saved(
+            track, saved_ids, badge.property("hasPages"), self.search_result_pages.get(item_id),
+        ))
+
+    @staticmethod
+    def _result_is_saved(track, saved_ids, has_collection, pages):
+        if track.is_standalone:
+            return track.playlist_id in saved_ids or (*track.track_id, False) in saved_ids
+        if not has_collection:
+            return track.playlist_id in saved_ids
+        if pages:
+            page_numbers = [page.page_number for page in pages]
+        elif track.page_count:
+            page_numbers = range(1, track.page_count + 1)
+        else:
+            return False
+        return all((track.bvid, page, False) in saved_ids or (track.bvid, page, True) in saved_ids
+                   for page in page_numbers)
 
     def refresh_library(self, *, contents_changed: bool = True):
         self._library_filter_timer.stop()

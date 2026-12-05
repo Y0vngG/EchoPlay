@@ -1560,6 +1560,7 @@ class SearchResultContainer(QWidget):
         self.bottom_border.hide()
 
     def set_excel(self, excel, grid_color):
+        self.findChild(SearchResultRow).set_excel(excel, grid_color)
         self.bottom_border.setVisible(excel)
         self.bottom_border.setProperty("gridColor", grid_color)
         self.bottom_border.update()
@@ -1610,9 +1611,8 @@ class SearchResultRow(QFrame):
         self.title.setMinimumWidth(0)
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.title.setToolTip(self.title.text())
-        self.set_excel(False)
 
-    def set_excel(self, excel):
+    def set_excel(self, excel, grid_color):
         self.excel = excel
         margins = (0, 0, 0, 0) if excel else (10, 6, 8, 6)
         self.layout().setContentsMargins(*margins)
@@ -1632,7 +1632,7 @@ class SearchResultRow(QFrame):
         self.title.setContentsMargins(4 if excel else 0, 0, 4 if excel else 0, 0)
         self.title.setStyleSheet("font-weight: 400;" if excel else "font-weight: 600;")
         self.cover.setFixedSize(92 if excel else 104, 52 if excel else 58)
-        color = self.reference.window()._theme_colors()["border"] if excel else None
+        color = grid_color if excel else None
         self.cover_cell.setProperty("gridColor", color)
         self.row_divider.setProperty("gridColor", color)
         self.row_divider.setVisible(excel)
