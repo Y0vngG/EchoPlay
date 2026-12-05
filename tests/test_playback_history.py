@@ -7,32 +7,95 @@ import unittest
 from unittest.mock import patch
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtMultimedia import QMediaPlayer
-from PySide6.QtWidgets import QApplication, QListWidgetItem
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QListWidgetItem, QPushButton
 from echoplay.models import Track
 from echoplay.storage import LibraryStore
 from echoplay.ui.main_window import MainWindow
 
 
 class PlaybackHistoryTests(unittest.TestCase):
+    def test_history_search_filters_only_history_as_you_type(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            store = LibraryStore(Path(directory) / "library.db")
+            settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+            first = Track("BVfirst", "Song One", "Uploader A", "03:00", "", "",
+                          artist="Singer", part_title="Acoustic", video_title="Collection")
+            second = Track("BVsecond", "Song Two", "Uploader B", "03:00", "", "")
+            store.record_playback(first)
+            store.record_playback(second)
+            store.add(replace(first, bvid="BVlibrary", title="Library Exclusive"))
+            with (
+                patch("echoplay.ui.main_window.QSettings", return_value=settings),
+                patch("echoplay.ui.main_window.load_session", return_value={}),
+                patch.object(MainWindow, "_start_worker"),
+            ):
+                window = MainWindow(store)
+                try:
+                    window.show()
+                    window.search_input.setText("Discover query")
+                    window.sidebar_history_button.click()
+                    field = window.history_search_input
+                    listing = window.history_results
+
+                    def visible_tracks():
+                        return [listing.item(i).data(Qt.ItemDataRole.UserRole)
+                                for i in range(listing.count()) if not listing.item(i).isHidden()]
+
+                    for skin in ("default", "excel"):
+                        with self.subTest(skin=skin):
+                            window._set_skin(skin)
+                            window.search_nav_button.click()
+                            app.processEvents()
+                            search_height = window.search_input.height()
+                            window.sidebar_history_button.click()
+                            app.processEvents()
+                            self.assertTrue(field.isVisible())
+                            self.assertEqual(field.height(), search_height)
+                            self.assertFalse(window.history_tab.findChildren(QPushButton, "searchButton"))
+                            self.assertLess(field.mapToGlobal(field.rect().bottomLeft()).y(),
+                                            listing.mapToGlobal(listing.rect().topLeft()).y())
+                            self.assertEqual(visible_tracks(), [second, first])
+                            QTest.keyClicks(field, "  aCoUsTiC  ")
+                            app.processEvents()
+                            self.assertEqual(visible_tracks(), [first])
+                            self.assertTrue(listing.visualItemRect(listing.item(0)).isEmpty())
+                            self.assertFalse(listing.visualItemRect(listing.item(1)).isEmpty())
+                            self.assertFalse(listing.itemWidget(listing.item(0)).isVisible())
+                            self.assertTrue(listing.itemWidget(listing.item(1)).isVisible())
+                            for query in ("singer", "song one", "uploader a", "collection"):
+                                field.setText(query)
+                                self.assertEqual(visible_tracks(), [first])
+                            field.setText("Library Exclusive")
+                            self.assertEqual(visible_tracks(), [])
+                            self.assertIn("没有匹配", window.history_status.text())
+                            field.clear()
+                            self.assertEqual(visible_tracks(), [second, first])
+                    self.assertEqual(window.search_input.text(), "Discover query")
+                    self.assertEqual(store.list_playback_history(), [second, first])
+                finally:
+                    window.close()
+
     def test_history_limit_recency_pages_and_persistence(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'library.db'
             store = LibraryStore(path)
-            tracks = [Track(f'BV{i}', f'Track {i}', 'Author', '03:00', '', '') for i in range(55)]
+            tracks = [Track(f'BV{i}', f'Track {i}', 'Author', '03:00', '', '') for i in range(105)]
             for track in tracks:
                 store.record_playback(track)
             self.assertEqual(store.list_playback_history(), list(reversed(tracks[5:])))
             store.record_playback(tracks[10])
             self.assertEqual(store.list_playback_history()[0], tracks[10])
-            self.assertEqual(len(store.list_playback_history()), 50)
+            self.assertEqual(len(store.list_playback_history()), 100)
             part = replace(tracks[10], page_number=2, page_url='https://www.bilibili.com/video/BV10?p=2')
             store.record_playback(part)
             history = LibraryStore(path).list_playback_history()
             self.assertEqual(history[:2], [part, tracks[10]])
-            self.assertEqual(len(history), 50)
+            self.assertEqual(len(history), 100)
             self.assertEqual(store.list_tracks(), [])
 
-    def test_button_results_themes_and_stale_search(self):
+    def test_browsing_history_has_its_own_page_and_preserves_search_results(self):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as directory:
             QSettings.setDefaultFormat(QSettings.Format.IniFormat)
@@ -45,9 +108,10 @@ class PlaybackHistoryTests(unittest.TestCase):
                 try:
                     window.page_stack.setCurrentWidget(window.search_tab)
                     window.show()
-                    window.history_button.click()
-                    self.assertEqual(window.results.count(), 1)
-                    self.assertIn('暂无', window.search_status.text())
+                    window.sidebar_history_button.click()
+                    self.assertIs(window.page_stack.currentWidget(), window.history_tab)
+                    self.assertEqual(window.history_results.count(), 0)
+                    self.assertIn('暂无浏览记录', window.history_status.text())
                     track = Track('BV1', 'Song', 'Author', '03:00', '', '')
                     window._request_play_track(track, record_history=True)
                     window.active_play_id = track.playback_id
@@ -55,29 +119,59 @@ class PlaybackHistoryTests(unittest.TestCase):
                     window._on_playback_state_changed(QMediaPlayer.PlaybackState.PausedState)
                     window._on_playback_state_changed(QMediaPlayer.PlaybackState.PlayingState)
                     self.assertEqual(store.list_playback_history(), [track])
+                    found = Track('BV2', 'Found', 'Author', '04:00', '', '')
+                    window.search_input.setText('last query')
+                    window.search_status.setText('search status')
+                    window.search_keyword = 'last query'
+                    window._append_search_results([found] * 10, 1)
+                    found_item = window.results.item(1)
+                    generation = window.search_generation
                     for skin in ('default', 'excel'):
                         window._set_skin(skin)
                         for theme in ('light', 'dark'):
                             window._set_theme(theme)
-                            window.history_button.click()
+                            window.search_nav_button.click()
                             app.processEvents()
-                            self.assertEqual(window.history_button.size(), window.search_button.size())
-                            self.assertLess(window.history_button.mapTo(window, window.history_button.rect().topLeft()).x(),
-                                            window.search_button.mapTo(window, window.search_button.rect().topLeft()).x())
-                            self.assertEqual(window.results.count(), 2)
-                            marker = window.results.item(0)
-                            self.assertEqual(marker.text(), "— 历史记录 —")
-                            self.assertEqual(marker.flags(), Qt.ItemFlag.NoItemFlags)
-                            self.assertEqual(marker.textAlignment(), Qt.AlignmentFlag.AlignCenter)
-                            self.assertEqual(window.results.item(1).data(Qt.ItemDataRole.UserRole), track)
-                    old_generation = window.search_generation - 1
-                    window._search_page_succeeded([], 1, old_generation)
-                    self.assertEqual(window.results.count(), 2)
-                    self.assertFalse(window.search_has_more)
-                    window.search_input.setText('new query')
-                    window.search()
+                            window.results.verticalScrollBar().setValue(120)
+                            scroll = window.results.verticalScrollBar().value()
+                            buttons = window.search_tab.findChildren(QPushButton, "searchButton")
+                            self.assertEqual(buttons, [window.search_button])
+                            if skin == "default":
+                                self.assertEqual(window.search_controls_layout.count(), 2)
+                                self.assertEqual(window.search_button.width(), 72)
+                                self.assertTrue(window.search_controls.rect().contains(
+                                    window.search_button.geometry()))
+                                self.assertGreater(window.search_button.geometry().left(),
+                                                   window.search_input.geometry().right())
+                            window.sidebar_history_button.click()
+                            app.processEvents()
+                            self.assertEqual(window.sidebar_history_button.text(), "浏览记录")
+                            self.assertTrue(window.sidebar_history_button.isChecked())
+                            self.assertIs(window.page_stack.currentWidget(), window.history_tab)
+                            self.assertFalse(window.search_input.isVisible())
+                            self.assertEqual(window.history_results.count(), 1)
+                            self.assertEqual(window.history_results.item(0).data(Qt.ItemDataRole.UserRole), track)
+                            window.search_nav_button.click()
+                            app.processEvents()
+                            self.assertEqual(window.search_input.text(), 'last query')
+                            self.assertEqual(window.search_status.text(), 'search status')
+                            self.assertEqual(window.search_keyword, 'last query')
+                            self.assertEqual(window.search_generation, generation)
+                            self.assertIs(window.results.item(1), found_item)
+                            self.assertEqual(window.results.verticalScrollBar().value(), scroll)
+                    store.record_playback(found)
+                    window.show_playback_history()
+                    self.assertIs(window.results.item(1), found_item)
+                    self.assertEqual(window.history_results.count(), 2)
+                    for i in range(100):
+                        store.record_playback(replace(found, bvid=f'BV-history-{i}'))
+                    window.show_playback_history()
+                    self.assertEqual(window.history_results.count(), 100)
+                    self.assertIn('最多 100 条', window.history_status.text())
+                    self.assertIs(window.results.item(1), found_item)
+                    window._clear_search_results()
                     self.assertEqual(window.results.count(), 0)
-                    self.assertEqual(window.search_keyword, 'new query')
+                    self.assertEqual(window.history_results.count(), 100)
                 finally:
                     window.close()
 
@@ -106,11 +200,13 @@ class PlaybackHistoryTests(unittest.TestCase):
                     for history in (True, False):
                         if history:
                             window.show_playback_history()
+                            item = window.history_results.item(0)
                         else:
+                            window.search_nav_button.click()
                             window._clear_search_results()
                             window._append_search_results([track], 1)
+                            item = window.results.item(1)
                         app.processEvents()
-                        item = next(iter(window.search_result_row_items.values()))
                         window._search_result_pages_loaded(item, pages)
                         for _ in range(4):
                             app.processEvents()

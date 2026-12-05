@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
@@ -8,26 +10,39 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from echoplay.library_naming import TitleSuggestions
+from echoplay.ui.widgets import OutlinedPushButton
+
+
+@dataclass(frozen=True)
+class LibraryNameSelection:
+    title: str
+    artist: str
+    title_from_suggestion: bool
+    artist_overridden: bool
+    join_collection: bool
 
 
 class LibraryAddDialog(QDialog):
-    def __init__(self, suggestions: TitleSuggestions, is_collection: bool, parent: QWidget):
+    JOIN_COLLECTION = 2
+
+    def __init__(self, suggestions: TitleSuggestions, is_collection: bool, parent: QWidget, *,
+                 allow_collection: bool = False):
         super().__init__(parent)
         self.setWindowTitle("添加合集到曲库" if is_collection else "添加到曲库")
-        self.setStyleSheet("QPushButton#libraryNameSuggestion:checked { border-color: palette(highlight); }")
         self.resize(480, 0)
         self.title_from_suggestion = False
-        self.artist_input = "default"
+        self.artist_overridden = False
         layout = QVBoxLayout(self)
         if is_collection:
             guidance = QLabel(
-                "正在编辑第一个分 P。点选提示词可按同一规则调整其余分 P。"
-                "手动填写歌手会应用到整个合集。"
+                "正在编辑第一个分 P。点选歌曲名称的提示词可按同一规则调整其余分 P。"
+                "选择或输入的歌手会应用到整个合集。"
             )
             guidance.setWordWrap(True)
             layout.addWidget(guidance)
@@ -39,15 +54,46 @@ class LibraryAddDialog(QDialog):
         self.artist_field.textEdited.connect(self._artist_edited)
 
         buttons = QDialogButtonBox()
-        self.join_button = buttons.addButton("加入", QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        self.join_button = OutlinedPushButton("加入")
+        buttons.addButton(self.join_button, QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton(OutlinedPushButton("取消"), QDialogButtonBox.ButtonRole.RejectRole)
         self.join_button.setDefault(True)
-        self.join_button.setEnabled(bool(self.title_input.text().strip()))
-        self.title_input.textChanged.connect(lambda value: self.join_button.setEnabled(bool(value.strip())))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.join_collection_button = None
+        if allow_collection:
+            self.join_collection_button = OutlinedPushButton("加入合集")
+            self.join_collection_button.setAutoDefault(False)
+            self.join_collection_button.clicked.connect(lambda: self.done(self.JOIN_COLLECTION))
+            actions = QHBoxLayout()
+            actions.setSpacing(buttons.layout().spacing())
+            actions.addStretch()
+            actions.addWidget(self.join_collection_button)
+            buttons.setSizePolicy(QSizePolicy.Policy.Fixed, buttons.sizePolicy().verticalPolicy())
+            actions.addWidget(buttons)
+            layout.addLayout(actions)
+        else:
+            layout.addWidget(buttons)
+        self.title_input.textChanged.connect(self._update_join_buttons)
+        self._update_join_buttons(self.title_input.text())
         self.title_input.setFocus()
+
+    def _update_join_buttons(self, value):
+        enabled = bool(value.strip())
+        self.join_button.setEnabled(enabled)
+        if self.join_collection_button is not None:
+            self.join_collection_button.setEnabled(enabled)
+
+    def selection(self) -> LibraryNameSelection | None:
+        result = self.exec()
+        if result not in (QDialog.DialogCode.Accepted, self.JOIN_COLLECTION):
+            return None
+        title = self.title_input.text().strip()
+        if not title:
+            return None
+        return LibraryNameSelection(title, self.artist_field.text().strip(),
+                                    self.title_from_suggestion, self.artist_overridden,
+                                    result == self.JOIN_COLLECTION)
 
     def _add_field(self, layout: QVBoxLayout, label: str, value: str, phrases: list[str]) -> QLineEdit:
         field = QLineEdit(value)
@@ -68,9 +114,10 @@ class LibraryAddDialog(QDialog):
         buttons = QHBoxLayout(row)
         buttons.setContentsMargins(0, 0, 0, 0)
         for phrase in phrases:
-            button = QPushButton(row)
+            button = OutlinedPushButton(row)
             button.setObjectName("libraryNameSuggestion")
-            button.setText(button.fontMetrics().elidedText(phrase, Qt.TextElideMode.ElideRight, 180))
+            label = button.fontMetrics().elidedText(phrase, Qt.TextElideMode.ElideRight, 180)
+            button.setText(label.replace("&", "&&"))
             button.setAccessibleName(phrase)
             button.setToolTip(phrase)
             button.setAutoDefault(False)
@@ -95,10 +142,10 @@ class LibraryAddDialog(QDialog):
         if field is self.title_input:
             self.title_from_suggestion = True
         else:
-            self.artist_input = "suggestion"
+            self.artist_overridden = True
 
     def _title_edited(self):
         self.title_from_suggestion = False
 
     def _artist_edited(self):
-        self.artist_input = "manual"
+        self.artist_overridden = True

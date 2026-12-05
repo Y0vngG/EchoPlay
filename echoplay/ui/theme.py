@@ -2,110 +2,158 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication, QSizePolicy
 
-from echoplay.ui.widgets import ExcelSheetStack
-from echoplay.ui.icons import _make_control_icon
+from echoplay.ui.widgets import ExcelSheetStack, SearchResultRow
+from echoplay.ui.icons import WINDOW_CLOSE_RED, _make_control_icon
 
 
 class ThemeMixin:
+    def _sync_library_sidebar_highlight(self):
+        active = self.page_stack.currentWidget() is self.library_tab
+        for widget in (self.library_playlist_list, *self.library_browse_modes.buttons()):
+            if widget.property("libraryPageActive") == active:
+                continue
+            widget.setProperty("libraryPageActive", active)
+            style = widget.style()
+            style.unpolish(widget)
+            style.polish(widget)
+            widget.update()
+        self.library_playlist_list.viewport().update()
+
     def _apply_theme(self):
         excel = self.skin == "excel"
+        search_layout_changed = self.search_tab.currentIndex() != int(excel)
+        self._excel_column_geometry = None
         colors = self._theme_colors()
-        self.results.setProperty("excelCells", excel)
-        self.results.setProperty("sheetColor", colors["panel"])
-        self.results.setProperty("gridColor", colors["border"])
-        self.results.setProperty("textColor", colors["foreground"])
-        self.library_playlist_list.setProperty("excelCells", excel)
-        self.library_playlist_list.setProperty("gridColor", colors["border"])
-        self.library_playlist_list.viewport().update()
+        self._outline_colors = colors
+        dark = self.theme == "dark"
+        shortcut_conflict = "#ff797f" if dark else "#bb2030"
+        excel_outline = "#bdbdbd" if dark else "#202020"
+        caption_hover = ("#21262b" if dark else "#fcfcfd") if excel else colors["hover"]
+        sidebar_surface = colors["panel"] if dark else colors["window"]
+        content_surface = colors["window"] if dark else colors["panel"]
+        self.library_items.setProperty("coverColor", colors["cover"])
+        self.library_items.setProperty("activeRowColor", QColor(colors["badge"]))
+        for listing in (self.results, self.history_results):
+            listing.setProperty("excelCells", excel)
+            listing.setProperty("sheetColor", colors["panel"])
+            listing.setProperty("gridColor", colors["border"])
+            listing.setProperty("textColor", colors["foreground"])
         self.library_items.setProperty("excelCells", excel)
         self.library_items.setProperty("sheetColor", colors["panel"])
         self.library_items.setProperty("gridColor", colors["border"])
-        self.library_items.setProperty("rowHoverColor", QColor(colors["hover"]) if excel else QColor(128, 128, 128, 32))
+        self.library_items.setProperty("rowHoverColor", colors["hover_color"])
         self.library_items.viewport().update()
         self.excel_ribbon.set_theme(self.theme)
         self.excel_ribbon.setVisible(excel)
-        self.excel_column_header_row.setVisible(excel)
-        self.default_header.setVisible(not excel)
-        self.excel_title_row.setVisible(excel)
-        self.excel_navigation_row_number.setVisible(excel)
+        self.excel_headers.setVisible(excel)
+        if not excel:
+            self.excel_top_padding.setFixedHeight(0)
+        for sheet in (self.excel_headers, self.excel_transport, self.settings_excel_cells):
+            sheet.setProperty("excelGridColor", colors["border"])
+            sheet.update()
+        self.excel_playback_info.setProperty("gridColor", colors["border"])
+        self.excel_playback_info.update()
         self.excel_row_header.setVisible(excel)
         self.page_stack.setMinimumHeight(0)
-        self.excel_row_header.setProperty("excelSheetColor", colors["window"])
-        self.excel_row_header.setProperty("excelGridColor", colors["border"])
-        self.excel_row_header.setProperty("excelTextColor", colors["muted"])
-        self.excel_row_header.update()
+        for row_header in (self.excel_first_row_number, self.excel_row_header, self.excel_playback_row_header):
+            row_header.setProperty("excelSheetColor", colors["window"])
+            row_header.setProperty("excelGridColor", colors["border"])
+            row_header.setProperty("excelTextColor", colors["muted"])
+            row_header.update()
         self._update_excel_sheet_content_minimum_height()
-        self.navigation_layout.setSpacing(0 if excel else 10)
-        self.excel_sheet_layout.setSpacing(0 if excel else 10)
-        self.root_layout.setContentsMargins(
-            12 if excel else 28,
-            8 if excel else 22,
-            12 if excel else 28,
-            8 if excel else 18,
-        )
-        self.root_layout.setSpacing(4 if excel else 14)
+        target_layout = self.excel_sheet_content_layout if excel else self.body_layout
+        if target_layout.indexOf(self.sidebar) < 0:
+            target_layout.insertWidget(int(excel), self.sidebar)
+            self.sidebar.show()
+        if not excel:
+            self.sidebar.setFixedWidth(190)
+            for button in self.library_browse_modes.buttons():
+                button.setMinimumWidth(0)
+                button.setMaximumWidth(16777215)
+        self.sidebar.set_worksheet_grid(excel, colors["border"])
+        self.sidebar_layout.setContentsMargins(*((0, 0, 0, 0) if excel else (10, 12, 10, 8)))
+        self.sidebar_layout.setSpacing(0 if excel else 3)
+        for spacing in (self.sidebar_section_spacing, self.sidebar_list_spacing):
+            spacing.changeSize(0, 0 if excel else 6)
+        self.sidebar_separator.setVisible(not excel)
+        self.library_playlist_sidebar.layout().setSpacing(0 if excel else 4)
+        mode_inset = 0 if excel else 1
+        self.library_mode_layout.setContentsMargins(mode_inset, mode_inset, mode_inset, mode_inset)
+        self.add_playlist_button.setFixedHeight(ExcelSheetStack.cell_height if excel else 32)
+        title_bar = self.window_title_bar
+        self._configure_excel_caption(excel)
+        brand_layout = self.sidebar_layout
+        if title_bar is not None:
+            title_bar.brand_area.setVisible(not excel)
+            title_bar.brand_area.setFixedWidth(self.sidebar.width())
+            brand_layout = title_bar.brand_layout
+            title_bar.apply_theme(colors["foreground"])
+        if not excel and brand_layout.indexOf(self.sidebar_brand) < 0:
+            brand_layout.insertWidget(0, self.sidebar_brand)
+        self.sidebar_brand.setVisible(not excel)
+        brand_height = title_bar.height() if title_bar is not None else 40
+        self.sidebar_brand.setFixedHeight(28 if excel else brand_height)
+        self.sidebar_brand.layout().setContentsMargins(6, 0, 0, 0)
+        self.root_layout.setContentsMargins(0, 0, 0, 0)
+        self.root_layout.setSpacing(0)
         if excel:
             self._update_excel_ribbon_display_size()
         for button in self.navigation_group.buttons():
-            button.setMinimumHeight(
-                ExcelSheetStack.cell_height if excel else 44
-            )
+            button.setFixedHeight(ExcelSheetStack.cell_height if excel else 38)
             button.setIconSize(QSize(18, 18) if excel else QSize(22, 22))
+        self._set_excel_history_page(excel)
+        self.history_status.setMinimumHeight(ExcelSheetStack.cell_height if excel else 0)
+        self.history_status.setMaximumHeight(ExcelSheetStack.cell_height if excel else 16777215)
         self._set_excel_search_page(excel)
-        self._set_excel_library_page(excel)
-        self.library_playlist_title.setContentsMargins(
-            4 if excel else 0, 0, 0, 0
+        self.search_status.setVisible(
+            not excel or not self.results.count() or self._search_manual_retry_page is not None
         )
-        if excel:
-            self.add_playlist_button.setMinimumWidth(0)
-            self.add_playlist_button.setMaximumWidth(16777215)
-            self.add_playlist_button.setFixedHeight(
-                ExcelSheetStack.cell_height
+        self._set_excel_library_page(excel)
+        self._set_excel_settings(excel)
+        for area in (self.results, self.history_results, self.library_items,
+                     self.library_playlist_list, self.settings_excel_scroll,
+                     self.excel_content_scroll_area):
+            area.set_worksheet_scroll(excel)
+        self.library_playlist_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff if excel else Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        if self.playback_layout_stack.currentIndex() != int(excel):
+            self._set_playback_layout(excel)
+        self._sync_library_sidebar_highlight()
+        self.playback_cover.setVisible(not excel)
+        for area in (self.results, self.history_results, self.library_items, self.settings_excel_scroll):
+            area.setVerticalScrollBarPolicy(
+                Qt.ScrollBarPolicy.ScrollBarAlwaysOn if excel else Qt.ScrollBarPolicy.ScrollBarAsNeeded
             )
-            self.add_playlist_button.setSizePolicy(
-                QSizePolicy.Policy.Ignored,
-                QSizePolicy.Policy.Fixed,
-            )
-        else:
-            self.add_playlist_button.setFixedSize(34, 34)
-            self.add_playlist_button.setSizePolicy(
-                QSizePolicy.Policy.Fixed,
-                QSizePolicy.Policy.Fixed,
-            )
+        self.add_playlist_button.setIcon(
+            QIcon() if excel else _make_control_icon("playlist_add", QColor(colors["foreground"]))
+        )
         self.library_filter.setMinimumHeight(
             ExcelSheetStack.cell_height if excel else 0
         )
         self.library_filter.setMaximumHeight(
             ExcelSheetStack.cell_height if excel else 16777215
         )
-        self.library_playlist_header.setFixedHeight(
-            ExcelSheetStack.cell_height if excel else 34
-        )
-        self.library_browse_button.setIcon(
-            _make_control_icon("switch_view", QColor(colors["accent"]))
-        )
-        self._update_library_playlist_item_sizes()
-        self.search_input.setMinimumHeight(
-            ExcelSheetStack.cell_height if excel else 0
-        )
-        self.search_input.setMaximumHeight(
-            ExcelSheetStack.cell_height if excel else 16777215
-        )
+        self.library_filter.setMaximumWidth(16777215 if excel else 280)
+        self._update_library_playlist_rows()
+        for search_input in (self.search_input, self.history_search_input):
+            search_input.setMinimumHeight(ExcelSheetStack.cell_height if excel else 0)
+            search_input.setMaximumHeight(ExcelSheetStack.cell_height if excel else 16777215)
         self.search_button.setMinimumHeight(
             ExcelSheetStack.cell_height if excel else 0
         )
         self.search_button.setMaximumHeight(
             ExcelSheetStack.cell_height if excel else 16777215
         )
-        self.history_button.setMinimumHeight(ExcelSheetStack.cell_height if excel else 0)
-        self.history_button.setMaximumHeight(ExcelSheetStack.cell_height if excel else 16777215)
-        for button, icon_name in ((self.history_button, "history"), (self.search_button, "search")):
-            button.setIcon(_make_control_icon(icon_name, QColor("#ffffff")))
-            button.setIconSize(QSize(20, 20))
-        # Keep the icon buttons the same width in both skins.
-        button_width = max(self.history_button.sizeHint().width(), self.search_button.sizeHint().width())
-        for button in (self.history_button, self.search_button):
-            button.setFixedWidth(button_width if not excel else max(1, self.excel_search_view.width() // 12))
+        self.search_button.setSizePolicy(
+            QSizePolicy.Policy.Ignored if excel else QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Fixed,
+        )
+        self.search_button.setMinimumWidth(0 if excel else 72)
+        self.search_button.setMaximumWidth(16777215 if excel else 72)
+        self.search_button.setText("搜索" if excel else "")
+        self.search_button.setIcon(QIcon() if excel else _make_control_icon("search", QColor("#ffffff")))
+        self.search_button.setIconSize(QSize(20, 20))
         self.search_history_popup.delete_button.setIcon(
             _make_control_icon("close", QColor(colors["muted"])))
         self.search_history_popup.setStyleSheet(f"""
@@ -120,7 +168,7 @@ class ThemeMixin:
                 color: {colors['muted']}; background: transparent;
                 border: none; border-radius: 4px; padding: 0; font-size: 18px;
             }}
-            QToolButton#recentSearchDeleteButton:hover {{
+            QToolButton#recentSearchDeleteButton[pointerHover="true"] {{
                 color: {colors['accent']}; background: {colors['hover']};
             }}
             QListView::item:hover {{
@@ -153,6 +201,7 @@ class ThemeMixin:
         palette.setColor(QPalette.ColorRole.ButtonText, QColor(colors["foreground"]))
         palette.setColor(QPalette.ColorRole.Highlight, QColor(colors["accent"]))
         palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+        palette.setColor(QPalette.ColorRole.Link, QColor(colors["accent"]))
         palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(colors["muted"]))
         app.setPalette(palette)
         playing_page_pixmap = QPixmap(16, 16)
@@ -171,12 +220,40 @@ class ThemeMixin:
             }}
             QLabel#brandTitle {{
                 color: {colors["foreground"]};
-                font-size: 18px;
+                font-size: 19px;
                 font-weight: 700;
             }}
-            QLabel#brandSubtitle {{
-                color: {colors["muted"]};
-                font-size: 11px;
+            QFrame#appSidebar {{
+                background-color: {sidebar_surface};
+                border: none;
+                border-right: 1px solid {colors["border"]};
+            }}
+            QFrame#windowTitleBar {{
+                background-color: {"transparent" if excel else content_surface};
+                border: none;
+            }}
+            QFrame#windowTitleBrand {{
+                background-color: {sidebar_surface};
+                border: none;
+                border-right: 1px solid {colors["border"]};
+            }}
+            QToolButton#windowTitleButton, QToolButton#windowCloseButton {{
+                background-color: transparent;
+                border: none;
+                padding: 0;
+            }}
+            QToolButton#windowTitleButton[pointerHover="true"] {{
+                background-color: {caption_hover};
+            }}
+            QToolButton#windowTitleButton:pressed {{
+                background-color: {colors["badge"]};
+            }}
+            QToolButton#windowCloseButton[pointerHover="true"] {{
+                background-color: {WINDOW_CLOSE_RED};
+            }}
+            QFrame#sidebarSeparator {{
+                background-color: {colors["border"]};
+                border: none;
             }}
             QPushButton {{
                 background-color: {colors["panel"]};
@@ -185,7 +262,7 @@ class ThemeMixin:
                 border-radius: 10px;
                 padding: 9px 14px;
             }}
-            QPushButton:hover {{ border-color: {colors["accent"]}; }}
+            QPushButton[pixelOutline="true"] {{ border-color: transparent; }}
             QPushButton:disabled {{ color: {colors["muted"]}; }}
             QPushButton#searchResultAddButton {{
                 color: {colors["accent"]};
@@ -193,7 +270,7 @@ class ThemeMixin:
                 font-weight: 500;
                 padding: 4px 12px;
             }}
-            QPushButton#searchResultAddButton:hover,
+            QPushButton#searchResultAddButton[pointerHover="true"],
             QPushButton#searchResultAddButton:pressed {{
                 color: {colors["accent"]};
                 background-color: {colors["hover"]};
@@ -201,76 +278,104 @@ class ThemeMixin:
             QToolButton#taskbarIconTile, QToolButton#taskbarIconAdd {{
                 background-color: transparent;
                 color: {colors["foreground"]};
-                border: 1px solid {colors["border"]};
+                border: 1px solid transparent;
                 border-radius: 14px;
                 padding: 8px;
             }}
             QToolButton#skinOptionTile {{
                 background-color: transparent;
                 color: {colors["foreground"]};
-                border: 1px solid {colors["border"]};
+                border: 1px solid transparent;
                 border-radius: 14px;
                 padding: 8px;
-            }}
-            QToolButton#taskbarIconTile:hover,
-            QToolButton#taskbarIconAdd:hover,
-            QToolButton#skinOptionTile:hover {{
-                background-color: {colors["hover"]};
-                border-color: {colors["accent"]};
             }}
             QToolButton#taskbarIconTile:checked,
             QToolButton#skinOptionTile:checked {{
                 background-color: {colors["hover"]};
-                border-color: {colors["accent"]};
+            }}
+            QToolButton#taskbarIconTile[pointerHover="true"]:!checked,
+            QToolButton#taskbarIconAdd[pointerHover="true"],
+            QToolButton#skinOptionTile[pointerHover="true"]:!checked {{
+                background-color: {colors["hover"]};
             }}
             QToolButton#taskbarIconAdd {{
                 color: {colors["accent"]};
                 font-size: 34px;
             }}
-            QToolButton#playlistAddButton, QToolButton#libraryBrowseButton {{
-                background-color: transparent;
-                color: {colors["accent"]};
+            QFrame#libraryBrowseModes {{
+                background-color: {sidebar_surface};
                 border: 1px solid {colors["border"]};
                 border-radius: 9px;
             }}
-            QToolButton#playlistAddButton {{
-                font-size: 20px;
-            }}
-            QToolButton#libraryBrowseButton {{ padding: 2px; }}
-            QToolButton#playlistAddButton:hover, QToolButton#libraryBrowseButton:hover {{
-                background-color: {colors["hover"]};
-                border-color: {colors["accent"]};
-            }}
-            QSplitter#librarySplitter::handle {{
+            QPushButton#libraryBrowseMode {{
                 background-color: transparent;
-                border-left: 1px solid rgba(128, 128, 128, 80);
+                color: {colors["muted"]};
+                border: none;
+                outline: none;
+                border-radius: 8px;
+                padding: 0 4px;
             }}
-            QSplitter#librarySplitter::handle:hover {{
-                background-color: rgba(128, 128, 128, 20);
+            QPushButton#libraryBrowseMode[pointerHover="true"] {{
+                color: {colors["foreground"]};
+                background-color: {colors["hover"]};
+            }}
+            QPushButton#libraryBrowseMode:checked {{
+                color: {colors["foreground"]};
+                font-weight: 600;
+            }}
+            QPushButton#libraryBrowseMode[libraryPageActive="true"]:checked {{
+                background-color: {colors["badge"]};
+            }}
+            QPushButton#playlistAddButton {{
+                background-color: transparent;
+                color: {colors["foreground"]};
+                border: 1px solid transparent;
+                outline: none;
+                border-radius: 5px;
+                text-align: left;
+                padding: 0 12px;
+            }}
+            QPushButton#playlistAddButton[pointerHover="true"] {{
+                background-color: {colors["hover"]};
             }}
             QPushButton#navigationTab {{
                 background-color: transparent;
-                color: {colors["muted"]};
-                border: 1px solid transparent;
-                border-radius: 12px;
+                color: {colors["foreground"]};
+                border: none;
+                outline: none;
+                border-radius: 6px;
                 font-size: 14px;
-                font-weight: 600;
-                padding: 10px 12px;
+                text-align: left;
+                padding: 0 13px;
             }}
-            QPushButton#navigationTab:hover {{
+            QPushButton#navigationTab[pointerHover="true"] {{
                 background-color: {colors["hover"]};
                 color: {colors["foreground"]};
             }}
             QPushButton#navigationTab:checked {{
-                background-color: {colors["panel"]};
-                color: {colors["accent"]};
-                border-color: {colors["border"]};
+                background-color: {colors["badge"]};
+                font-weight: 600;
             }}
             QPushButton#playbackControlButton {{
+                min-width: 32px;
+                min-height: 32px;
+                padding: 0;
+                border: 1px solid transparent;
+                background-color: transparent;
+                border-radius: 8px;
+            }}
+            QPushButton#playbackControlButton[pointerHover="true"],
+            QPushButton#playbackControlButton[keyboardFocus="true"]:focus {{
+                background-color: {colors["hover"]};
+            }}
+            QPushButton#playbackControlButton[primaryTransport="true"] {{
                 min-width: 40px;
                 min-height: 40px;
-                padding: 6px;
-                border-radius: 12px;
+                background-color: {colors["accent"]};
+                border-radius: 21px;
+            }}
+            QPushButton#playbackControlButton[primaryTransport="true"]:disabled {{
+                background-color: {colors["badge"]};
             }}
             QToolButton#volumeButton {{
                 background-color: transparent;
@@ -278,9 +383,8 @@ class ThemeMixin:
                 border-radius: 9px;
                 padding: 4px;
             }}
-            QToolButton#volumeButton:hover {{
+            QToolButton#volumeButton[pointerHover="true"] {{
                 background-color: {colors["hover"]};
-                border-color: {colors["border"]};
             }}
             QToolButton#playbackOrderButton, QToolButton#playbackQueueButton {{
                 background-color: transparent;
@@ -288,13 +392,11 @@ class ThemeMixin:
                 border-radius: 9px;
                 padding: 4px;
             }}
-            QToolButton#playbackOrderButton:hover, QToolButton#playbackQueueButton:hover {{
+            QToolButton#playbackOrderButton[pointerHover="true"], QToolButton#playbackQueueButton[pointerHover="true"] {{
                 background-color: {colors["hover"]};
-                border-color: {colors["border"]};
             }}
             QToolButton#playbackOrderButton:checked {{
                 background-color: {colors["hover"]};
-                border-color: {colors["accent"]};
             }}
             QFrame#playbackQueuePopup {{
                 background-color: {colors["panel"]};
@@ -308,12 +410,10 @@ class ThemeMixin:
             QPushButton#searchButton {{
                 background-color: {colors["accent"]};
                 color: #ffffff;
-                border-color: {colors["accent"]};
                 font-weight: 600;
             }}
-            QPushButton#searchButton:hover {{
+            QPushButton#searchButton[pointerHover="true"] {{
                 background-color: {colors["accent"]};
-                border-color: {colors["accent"]};
             }}
             QLineEdit, QListWidget, QComboBox {{
                 background-color: {colors["panel"]};
@@ -330,10 +430,18 @@ class ThemeMixin:
                 padding: 8px 10px;
             }}
             QLineEdit#searchInput:focus {{
-                border-color: {colors["accent"]};
+                border-color: transparent;
             }}
             QLineEdit:focus, QKeySequenceEdit:focus {{
                 border-color: {colors["accent"]};
+            }}
+            QKeySequenceEdit QLineEdit:focus,
+            QKeySequenceEdit QLineEdit[windowsConflict="true"] {{
+                border-color: transparent;
+            }}
+            QLabel#shortcutConflictHint {{
+                color: {shortcut_conflict};
+                background: transparent;
             }}
             QSlider::groove:horizontal {{
                 height: 6px;
@@ -364,15 +472,40 @@ class ThemeMixin:
                 border: none;
                 outline: none;
             }}
+            QListWidget#searchResultPages {{
+                selection-color: {colors["foreground"]};
+            }}
             QListWidget#libraryPlaylistList::item:selected {{
+                background-color: transparent;
+                color: {colors["foreground"]};
+                border-radius: 5px;
+            }}
+            QListWidget#libraryPlaylistList::item:hover,
+            QListWidget#libraryPlaylistList::item:selected:hover {{
                 background-color: {colors["hover"]};
-                color: {colors["accent"]};
-                border-radius: 6px;
+            }}
+            QListWidget#libraryPlaylistList[libraryPageActive="true"]::item:selected {{
+                background-color: {colors["badge"]};
+            }}
+            QListWidget#libraryPlaylistList,
+            QListWidget#libraryItems,
+            QListWidget#searchResults {{
+                background-color: transparent;
+                border: none;
+                padding: 0;
+            }}
+            QListWidget#libraryPlaylistList {{
+                outline: none;
+            }}
+            QListWidget#libraryPlaylistList::item {{
+                min-height: 30px;
+                border: none;
+                border-radius: 5px;
+                padding: 0 8px 0 11px;
             }}
             QStackedWidget#pageStack {{
-                background-color: {colors["panel"]};
-                border: 1px solid {colors["border"]};
-                border-radius: 18px;
+                background-color: {content_surface};
+                border: none;
             }}
             QWidget#searchPage, QWidget#libraryPage, QWidget#settingsPage {{
                 background-color: transparent;
@@ -415,9 +548,14 @@ class ThemeMixin:
                 font-weight: 600;
             }}
             QFrame#playbackBar {{
-                background-color: {colors["panel"]};
-                border: 1px solid {colors["border"]};
-                border-radius: 16px;
+                background-color: {sidebar_surface};
+                border: none;
+                border-top: 1px solid {colors["border"]};
+            }}
+            QLabel#playbackCover {{
+                background-color: {colors["cover"]};
+                color: {colors["muted"]};
+                border-radius: 4px;
             }}
             QLabel#mutedText {{ color: {colors["muted"]}; }}
             QLabel#coverPlaceholder {{
@@ -470,8 +608,48 @@ class ThemeMixin:
                 font-size: 13px;
             }}
             QLabel#brandTitle {{
-                font-size: 21px;
+                font-size: 16px;
                 font-weight: 600;
+            }}
+            QLabel#excelSettingsHeading, QLabel#excelSheetTitle {{
+                color: {colors["foreground"]};
+                font-size: 14px;
+                font-weight: 600;
+            }}
+            QFrame#appSidebar {{
+                background-color: {colors["panel"]};
+                border: none;
+            }}
+            QFrame#libraryBrowseModes {{
+                background-color: {colors["panel"]};
+                border: none;
+                border-radius: 0;
+            }}
+            QPushButton#libraryBrowseMode, QPushButton#playlistAddButton {{
+                background-color: {colors["panel"]};
+                color: {colors["foreground"]};
+                border: none;
+                border-radius: 0;
+                padding: 0 4px;
+            }}
+            QListWidget#libraryPlaylistList::item:selected {{
+                border-radius: 0;
+            }}
+            QPushButton#libraryBrowseMode {{
+                text-align: left;
+            }}
+            QPushButton#playlistAddButton {{
+                text-align: center;
+            }}
+            QPushButton#libraryBrowseMode[pointerHover="true"], QPushButton#playlistAddButton[pointerHover="true"] {{
+                background-color: {colors["hover"]};
+            }}
+            QListWidget#libraryPlaylistList::item {{
+                background-color: {colors["panel"]};
+                border-radius: 0;
+                border: none;
+                min-height: 0;
+                padding: 0 4px;
             }}
             QPushButton {{
                 border-radius: 0;
@@ -481,39 +659,31 @@ class ThemeMixin:
                 background-color: {colors["panel"]};
                 color: {colors["foreground"]};
                 border: none;
-                border-right: 1px solid {colors["border"]};
-                border-bottom: 1px solid {colors["border"]};
                 border-radius: 0;
                 font-size: 12px;
                 font-weight: 400;
                 padding: 0 6px;
             }}
-            QPushButton#navigationTab:hover {{
+            QPushButton#navigationTab[pointerHover="true"] {{
                 background-color: {colors["hover"]};
                 color: {colors["foreground"]};
             }}
             QPushButton#navigationTab:checked {{
-                background-color: {colors["panel"]};
+                background-color: {colors["hover"]};
                 color: {colors["accent"]};
-                border-right: 1px solid {colors["border"]};
-                border-bottom: 1px solid {colors["accent"]};
                 font-weight: 600;
             }}
             QPushButton#searchButton,
-            QPushButton#searchButton:hover,
+            QPushButton#searchButton[pointerHover="true"],
             QPushButton#searchButton:pressed {{
                 background-color: {excel_search_button_color};
                 color: #ffffff;
                 border: none;
-                border-right: 1px solid {colors["border"]};
-                border-bottom: 1px solid {colors["border"]};
                 padding: 0 10px;
             }}
             QLineEdit#searchInput {{
                 border-radius: 0;
                 border: none;
-                border-right: 1px solid {colors["border"]};
-                border-bottom: 1px solid {colors["border"]};
                 padding: 0 10px;
             }}
             QPushButton#playbackControlButton,
@@ -521,25 +691,56 @@ class ThemeMixin:
             QToolButton#playbackQueueButton,
             QToolButton#playbackOrderButton {{
                 background-color: {colors["panel"]};
-                border: 1px solid {colors["border"]};
+                border: none;
+                border-radius: 0;
+                min-width: 0;
+                min-height: 0;
+                padding: 0;
+            }}
+            QPushButton#playbackControlButton[primaryTransport="true"] {{
+                min-width: 0;
+                min-height: 0;
+                background-color: {colors["panel"]};
+                border: none;
                 border-radius: 0;
             }}
-            QPushButton#playbackControlButton:hover,
-            QToolButton#volumeButton:hover,
-            QToolButton#playbackQueueButton:hover,
-            QToolButton#playbackOrderButton:hover,
+            QPushButton#playbackControlButton[primaryTransport="true"]:disabled {{
+                background-color: {colors["panel"]};
+            }}
+            QPushButton#playbackControlButton[pointerHover="true"],
+            QPushButton#playbackControlButton[keyboardFocus="true"]:focus,
+            QToolButton#volumeButton[pointerHover="true"],
+            QToolButton#volumeButton[keyboardFocus="true"]:focus,
+            QToolButton#playbackQueueButton[pointerHover="true"],
+            QToolButton#playbackQueueButton[keyboardFocus="true"]:focus,
+            QToolButton#playbackOrderButton[pointerHover="true"],
+            QToolButton#playbackOrderButton[keyboardFocus="true"]:focus,
             QToolButton#playbackOrderButton:checked {{
                 background-color: {colors["hover"]};
-                border-color: {colors["accent"]};
             }}
-            QToolButton#skinOptionTile {{
+            QWidget#excelSettingsCells QPushButton,
+            QWidget#excelSettingsCells QToolButton,
+            QWidget#excelSettingsCells QKeySequenceEdit,
+            QWidget#excelSettingsCells QKeySequenceEdit QLineEdit {{
+                border: none;
                 border-radius: 0;
+                padding: 0 8px;
             }}
-            QToolButton#taskbarIconTile,
-            QToolButton#taskbarIconAdd,
-            QToolButton#libraryBrowseButton,
-            QToolButton#playlistAddButton {{
-                border-radius: 0;
+            QWidget#excelSettingsCells QToolButton,
+            QWidget#excelSettingsCells QToolButton:checked,
+            QWidget#excelSettingsCells QKeySequenceEdit {{
+                background-color: transparent;
+                padding: 0;
+            }}
+            QWidget#excelSettingsCells QToolButton[pointerHover="true"],
+            QWidget#excelSettingsCells QToolButton[keyboardFocus="true"]:focus,
+            QWidget#excelSettingsCells QPushButton[pointerHover="true"]:enabled,
+            QWidget#excelSettingsCells QPushButton:pressed:enabled,
+            QWidget#excelSettingsCells QPushButton[keyboardFocus="true"]:focus:!checked:enabled {{
+                background-color: {colors["hover"]};
+            }}
+            QWidget#excelSettingsCells QPushButton#streamQualityOption:checked:enabled {{
+                background-color: {colors["accent"]};
             }}
             QLineEdit, QListWidget, QComboBox, QKeySequenceEdit {{
                 border-radius: 0;
@@ -558,50 +759,34 @@ class ThemeMixin:
             }}
             QFrame#playbackBar {{
                 background-color: {colors["window"]};
-                border: 1px solid {colors["border"]};
+                border: none;
+                border-radius: 0;
+            }}
+            QFrame#excelPlaybackDivider {{
+                background-color: {excel_outline};
+                border: none;
+            }}
+            QWidget#excelTopPadding {{
+                background-color: {colors["window"]};
+            }}
+            QFrame#excelPlaybackInfo {{
+                background-color: {colors["panel"]};
+                border: none;
+            }}
+            QFrame#playbackQueuePopup {{
                 border-radius: 0;
             }}
             QFrame#settingsSeparator {{
                 background-color: {colors["border"]};
             }}
-            QToolButton#playlistAddButton {{
-                border-radius: 0;
-            }}
-            QFrame#librarySplitter::handle {{
-                border-left: 1px solid {colors["border"]};
-            }}
             QLabel#excelRibbonImage {{
                 background-color: {colors["window"]};
-                border-bottom: 1px solid {colors["border"]};
-            }}
-            QWidget#excelColumnHeaderRow,
-            QWidget#excelRowHeader,
-            QLabel#excelRowHeader {{
-                background-color: {colors["window"]};
-                border: 1px solid {colors["border"]};
-            }}
-            QLabel#excelColumnHeader {{
-                color: {colors["muted"]};
-                border-right: 1px solid {colors["border"]};
-                font-size: 11px;
-            }}
-            QLabel#excelRowNumber {{
-                background-color: {colors["window"]};
-                color: {colors["muted"]};
-                border-right: 1px solid {colors["border"]};
-                border-bottom: 1px solid {colors["border"]};
-                font-size: 11px;
-            }}
-            QLabel#excelTitleCell, QLabel#excelBlankCell {{
-                background-color: {colors["panel"]};
                 border: none;
-                border-right: 1px solid {colors["border"]};
-                border-bottom: 1px solid {colors["border"]};
             }}
-            QLabel#excelTitleCell {{
-                color: {colors["accent"]};
-                font-size: 12px;
-                font-weight: 600;
+            QWidget#excelRowHeader, QLabel#excelColumnHeader {{
+                background-color: {colors["window"]};
+                color: {colors["muted"]};
+                font-size: 11px;
             }}
             QWidget#excelSearchView {{
                 background-color: transparent;
@@ -610,21 +795,16 @@ class ThemeMixin:
                 background-color: {colors["panel"]};
                 color: {colors["foreground"]};
                 border: none;
-                border-right: 1px solid {colors["border"]};
-                border-bottom: 1px solid {colors["border"]};
                 font-size: 14px;
                 font-weight: 600;
             }}
             QLabel#excelSearchStatusCell {{
                 background-color: {colors["panel"]};
                 border: none;
-                border-bottom: 1px solid {colors["border"]};
                 padding: 3px 8px;
             }}
             QLabel#excelSearchBlankCell {{
                 background-color: {colors["panel"]};
-                border-right: 1px solid {colors["border"]};
-                border-bottom: 1px solid {colors["border"]};
             }}
             QListWidget#searchResults {{
                 background-color: transparent;
@@ -646,18 +826,16 @@ class ThemeMixin:
             QFrame#searchResultRow {{
                 background-color: {colors["panel"]};
                 border: none;
-                border-bottom: 1px solid {colors["border"]};
             }}
             QPushButton#searchResultAddButton {{
                 background-color: {colors["panel"]};
                 color: {colors["accent"]};
                 border: none;
-                border-left: 1px solid {colors["border"]};
                 border-radius: 0;
                 padding: 0 4px;
                 font-size: 22px;
             }}
-            QPushButton#searchResultAddButton:hover {{
+            QPushButton#searchResultAddButton[pointerHover="true"] {{
                 background-color: {colors["hover"]};
             }}
             QPushButton#searchResultAddButton:pressed {{
@@ -666,24 +844,19 @@ class ThemeMixin:
             }}
             QFrame#searchResultRow QWidget#searchCoverCell {{
                 background-color: {colors["panel"]};
-                border-right: 1px solid {colors["border"]};
             }}
             QWidget#searchResultContainer {{
                 background-color: {colors["panel"]};
             }}
-            QFrame#searchResultBottomBorder {{
-                background-color: {colors["border"]};
-                border: none;
-            }}
             QListWidget#searchResultPages {{
                 background-color: {colors["panel"]};
                 border: none;
-                border-left: 1px solid {colors["border"]};
+                border-left: 1px solid transparent;
                 padding: 0;
             }}
             QListWidget#searchResultPages::item {{
                 padding: 0 4px;
-                border-bottom: 1px solid {colors["border"]};
+                border-bottom: none;
             }}
             QStackedWidget#pageStack {{
                 background-color: transparent;
@@ -705,24 +878,13 @@ class ThemeMixin:
             QListWidget::item {{
                 border-bottom: 1px solid {colors["border"]};
             }}
-            QListWidget#libraryPlaylistList::item:selected {{
-                background-color: {colors["hover"]};
-                color: {colors["accent"]};
-                border-radius: 0;
-            }}
             QWidget#excelLibraryView {{
                 background-color: transparent;
-            }}
-            QWidget#excelLibraryPlaylistHeader {{
-                background-color: {colors["panel"]};
-                border-bottom: 1px solid {colors["border"]};
             }}
             QLabel#excelLibraryTitleCell,
             QLabel#excelLibraryBlankCell {{
                 background-color: {colors["panel"]};
                 border: none;
-                border-right: 1px solid {colors["border"]};
-                border-bottom: 1px solid {colors["border"]};
             }}
             QLabel#excelLibraryTitleCell {{
                 color: {colors["foreground"]};
@@ -732,50 +894,20 @@ class ThemeMixin:
             }}
             QLineEdit#libraryFilter {{
                 border: none;
-                border-left: 1px solid {colors["border"]};
-                border-bottom: 1px solid {colors["border"]};
                 padding: 0 4px;
-            }}
-            QToolButton#playlistAddButton {{
-                background-color: {colors["accent"]};
-                color: #ffffff;
-                border: none;
-                border-bottom: 1px solid {colors["border"]};
-                border-radius: 0;
-                font-size: 18px;
-                padding: 0;
-            }}
-            QToolButton#playlistAddButton:hover {{
-                background-color: {colors["accent"]};
-            }}
-            QListWidget#libraryPlaylistList,
-            QListWidget#libraryItems {{
-                background-color: transparent;
-                border: none;
-                padding: 0;
-            }}
-            QListWidget#libraryPlaylistList::item {{
-                border-bottom: none;
-                padding: 0 4px;
-            }}
-            QFrame#libraryColumnBorder {{
-                background-color: {colors["border"]};
-                border: none;
             }}
             """
         stylesheet += f"""
             QPushButton#streamQualityOption {{
-                border-radius: {2 if excel else 8}px;
+                border-radius: {0 if excel else 8}px;
             }}
             QPushButton#streamQualityOption:checked {{
                 background-color: {colors["accent"]};
-                border-color: {colors["accent"]};
                 color: #ffffff;
                 font-weight: 600;
             }}
             QPushButton#streamQualityOption:disabled {{
                 background-color: {colors["window"]};
-                border-color: {colors["border"]};
                 color: {colors["muted"]};
             }}
             QScrollBar:vertical, QScrollBar:horizontal {{
@@ -804,19 +936,53 @@ class ThemeMixin:
             QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
                 background: none;
             }}
+            QListWidget#libraryPlaylistList QScrollBar:vertical {{
+                background-color: {sidebar_surface};
+                width: 6px;
+            }}
+            QListWidget#libraryPlaylistList QScrollBar::handle:vertical {{
+                background-color: {colors["muted"]};
+                border: 1px solid {sidebar_surface};
+                border-radius: 3px;
+            }}
+            QListWidget#libraryPlaylistList QScrollBar::handle:vertical:hover {{
+                background-color: {colors["scroll_hover"]};
+            }}
+            QListWidget#libraryPlaylistList QScrollBar::handle:vertical:pressed {{
+                background-color: {colors["scroll_pressed"]};
+            }}
             QAbstractScrollArea::corner {{ background-color: {colors["scroll_track"]}; }}
         """
         stylesheet += f"""
+            QLineEdit[pixelOutline="true"] {{
+                border-color: transparent;
+            }}
             QPushButton#searchButton:disabled {{
                 background-color: {colors["border"]};
-                border-color: {colors["border"]};
                 color: {colors["muted"]};
             }}
         """
         self.setStyleSheet(stylesheet)
+        self.excel_control_borders.setProperty("controlBorderColor", excel_outline)
+        self.excel_control_borders.setProperty("gridColor", colors["border"])
+        self.excel_control_borders.setProperty("selectionBorderColor", colors["accent"])
+        self.excel_control_borders.setProperty("shortcutConflictColor", shortcut_conflict)
+        self.excel_control_borders.setVisible(excel)
+        if excel:
+            self.excel_control_borders.raise_()
         self.library_items.doItemsLayout()
-        for item in self.search_result_row_items.values():
+        self.library_columns.update()
+        for item_id, item in self.search_result_row_items.items():
+            container = self.search_result_containers[item_id]
+            container.findChild(SearchResultRow).set_excel(excel)
+            container.set_excel(excel, colors["border"])
+            if search_layout_changed:
+                container.layout().setSpacing(0 if excel else 6)
+                page_list = self.search_result_page_lists[item_id]
+                if page_list.count() and item_id in self.search_result_pages:
+                    self._size_collection_page_list(page_list)
             self._update_search_result_item_size(item)
+        self._refresh_sidebar_logo()
         self._refresh_navigation_icons()
         self._refresh_track_control_icons()
         self._refresh_play_pause_icon()
@@ -824,6 +990,6 @@ class ThemeMixin:
         self._refresh_playback_order_icons()
         self._update_library_playing_indicator()
         self.results.viewport().update()
-        self._sync_search_sheet_scroll()
-        self._sync_library_column_border()
+        self.history_results.viewport().update()
+        self._sync_excel_grid_columns()
 

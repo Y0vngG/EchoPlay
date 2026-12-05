@@ -7,18 +7,35 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QPushButton, QScrollArea
 
-from echoplay.library_naming import library_add_phrases, suggest_library_title
+from echoplay.library_naming import TitleSuggestions, library_add_phrases, suggest_library_title
 from echoplay.models import Track
 from echoplay.storage import LibraryStore
 from echoplay.ui.library_add_dialog import LibraryAddDialog
 from echoplay.ui.main_window import MainWindow
+from echoplay.ui.widgets import AddToLibraryButton
 
 
 class LibraryAddNamingTests(unittest.TestCase):
+    def test_suggestions_hide_standalone_symbols_but_keep_symbols_in_names(self):
+        app = QApplication.instance() or QApplication([])
+        phrases = library_add_phrases(["A & B", " & ", "!", "，", "♪", "歌", "7"])
+        dialog = LibraryAddDialog(TitleSuggestions("Song", "", phrases), False, None)
+        try:
+            row = dialog.findChildren(QScrollArea)[0].widget()
+            buttons = {button.accessibleName(): button for button in row.findChildren(QPushButton)}
+            self.assertEqual(set(buttons), {"A & B", "A", "B", "歌", "7"})
+            button = buttons["A & B"]
+            self.assertEqual(button.text(), "A && B")
+            button.click()
+            self.assertEqual(dialog.title_input.text(), "A & B")
+        finally:
+            dialog.close()
+            app.processEvents()
+
     def test_android_title_and_phrase_rules(self):
         explicit = suggest_library_title("【Hi-Res】歌曲名：《夜曲》 | 原唱：周杰伦 | 周杰伦-十一月的萧邦")
         self.assertEqual((explicit.title, explicit.artist), ("夜曲", "周杰伦"))
@@ -33,6 +50,78 @@ class LibraryAddNamingTests(unittest.TestCase):
         )
         self.assertEqual(suggest_library_title("千万级装备试听：歌手 | 《歌名》").title, "歌名")
         self.assertEqual(suggest_library_title("Artist A - Song One").title, "Artist A - Song One")
+
+    def test_history_add_uses_the_displayed_part_and_can_join_the_collection(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            store = LibraryStore(Path(directory) / "library.db")
+            settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+            first = Track("BVhistory", "Archive - P1 Artist A - Chapter One", "Uploader", "03:00", "", "",
+                          part_title="Artist A - Chapter One", video_title="Archive", page_count=2)
+            second = replace(first, title="Archive - P2 Artist B - Chapter Two", page_number=2,
+                             part_title="Artist B - Chapter Two")
+            store.record_playback(replace(second, video_title="", part_title="", page_count=None))
+
+            def fetch_pages(_):
+                return [first, second]
+
+            def select_names(dialog, join_collection):
+                self.assertEqual(dialog.title_input.text(), second.part_title)
+                self.assertIsNotNone(dialog.join_collection_button)
+                dialog.show()
+                app.processEvents()
+                box = dialog.findChild(QDialogButtonBox)
+                cancel = next(button for button in box.buttons()
+                              if box.buttonRole(button) == QDialogButtonBox.ButtonRole.RejectRole)
+                collection, join = dialog.join_collection_button, dialog.join_button
+                before_join = join.mapTo(dialog, QPoint()).x() - collection.mapTo(dialog, QPoint(collection.width(), 0)).x()
+                before_cancel = cancel.mapTo(dialog, QPoint()).x() - join.mapTo(dialog, QPoint(join.width(), 0)).x()
+                self.assertGreater(before_cancel, 0)
+                self.assertEqual(before_join, before_cancel)
+                title_row = dialog.findChildren(QScrollArea)[0].widget()
+                phrases = {button.accessibleName(): button for button in title_row.findChildren(QPushButton)}
+                self.assertIn("Archive", phrases)
+                self.assertIn("Chapter Two", phrases)
+                phrases["Chapter Two"].click()
+                QTest.keyClicks(dialog.artist_field, "Shared Artist")
+                (dialog.join_collection_button if join_collection else dialog.join_button).click()
+                return dialog.result()
+
+            with (
+                patch("echoplay.ui.main_window.QSettings", return_value=settings),
+                patch("echoplay.ui.main_window.load_session", return_value={}),
+                patch("echoplay.ui.main_window.fetch_video_pages", side_effect=fetch_pages) as fetch,
+            ):
+                # Run metadata workers synchronously without making any network requests.
+                fetch.__name__ = "fetch_video_pages"
+                with patch.object(MainWindow, "_start_worker",
+                                  lambda _, worker: worker.run() if worker.function is fetch else None):
+                    window = MainWindow(store)
+                    try:
+                        window.show()
+                        window.show_playback_history()
+                        item = window.history_results.item(0)
+                        badge = window.search_result_collection_badges[id(item)]
+                        self.assertTrue(badge.property("hasPages"))
+                        add = window.search_result_containers[id(item)].findChild(AddToLibraryButton)
+                        for join_collection in (False, True):
+                            with patch.object(LibraryAddDialog, "exec",
+                                              lambda dialog: select_names(dialog, join_collection)):
+                                add.click()
+                            if not join_collection:
+                                fetch.assert_not_called()
+                                self.assertEqual(store.list_collection_tracks(first.bvid), [])
+                                self.assertEqual([(t.page_number, t.title, t.is_standalone)
+                                                  for t in store.list_tracks()], [(2, "Chapter Two", True)])
+                                self.assertTrue(add.isEnabled())
+                        fetch.assert_called_once()
+                        self.assertEqual([(t.part_title, t.artist) for t in store.list_collection_tracks(first.bvid)],
+                                         [("Chapter One", "Shared Artist"), ("Chapter Two", "Shared Artist")])
+                        window._append_search_results([first], 0)
+                        discover_item = window.results.item(0)
+                        self.assertTrue(window.search_result_collection_badges[id(discover_item)].property("hasPages"))
+                    finally:
+                        window.close()
 
     def test_url_add_cancel_and_collection_metadata_persistence(self):
         app = QApplication.instance() or QApplication([])
@@ -63,6 +152,7 @@ class LibraryAddNamingTests(unittest.TestCase):
                 button = next(button for button in row.findChildren(QPushButton)
                               if button.accessibleName() == phrase)
                 button.click()
+                return button
 
             def confirm(dialog):
                 self.assertEqual(dialog.title_input.text(), first.part_title)
@@ -74,7 +164,22 @@ class LibraryAddNamingTests(unittest.TestCase):
                 QTest.keyClicks(dialog.title_input, " ")
                 self.assertFalse(dialog.join_button.isEnabled())
                 choose(dialog, 0, "One")
-                choose(dialog, 1, "Artist A")
+                dialog.show()
+                button = choose(dialog, 1, "Artist A")
+                app.processEvents()
+                image = button.grab().toImage()
+                width, height = image.width(), image.height()
+                x, y = width // 2, height // 2
+                accent = dialog.parentWidget()._theme_colors()["accent"]
+                stroke = max(1, round(image.devicePixelRatio()))
+                for px, py, dx, dy in (
+                    (x, 0, 0, 1), (x, height - 1, 0, -1),
+                    (0, y, 1, 0), (width - 1, y, -1, 0),
+                ):
+                    self.assertEqual(sum(
+                        image.pixelColor(px + i * dx, py + i * dy).name() == accent
+                        for i in range(stroke + 1)
+                    ), stroke)
                 self.assertTrue(dialog.join_button.isEnabled())
                 dialog.join_button.click()
                 return dialog.result()
@@ -99,10 +204,10 @@ class LibraryAddNamingTests(unittest.TestCase):
                     self.assertEqual(store.count_tracks(playlist), 1)
                     pages = sorted(store.list_tracks(), key=lambda track: track.page_number)
                     self.assertEqual([(p.part_title, p.artist) for p in pages],
-                                     [("One", "Artist A"), ("Two Words", "Artist B")])
+                                     [("One", "Artist A"), ("Two Words", "Artist A")])
                     self.assertEqual({p.video_title for p in pages}, {"精选"})
                     self.assertEqual({p.author for p in pages}, {"上传者"})
-                    self.assertEqual(store.list_tracks("Artist B")[0].page_number, 2)
+                    self.assertEqual({p.page_number for p in store.list_tracks("Artist A")}, {1, 2})
                     self.assertEqual(store.list_playlist_tracks(playlist, "Artist A")[0].page_number, 1)
                     self.assertEqual(window.library_items.item(0).data(Qt.ItemDataRole.UserRole).title, "One")
                     window.selected_library_playlist_id = None
@@ -110,6 +215,18 @@ class LibraryAddNamingTests(unittest.TestCase):
                     self.assertEqual([window.library_items.item(i).data(Qt.ItemDataRole.UserRole).title
                                       for i in range(window.library_items.count())], ["One", "Two Words"])
                     window.selected_library_playlist_id = playlist
+
+                    def confirm_manual_artist(dialog):
+                        dialog.artist_field.selectAll()
+                        QTest.keyClicks(dialog.artist_field, "Manual collection artist")
+                        dialog.join_button.click()
+                        return dialog.result()
+
+                    manual_pages = [replace(page, bvid="BVmanual") for page in (first, second)]
+                    with patch.object(LibraryAddDialog, "exec", confirm_manual_artist):
+                        window._save_library_tracks(window._prompt_library_names(manual_pages), None)
+                    self.assertEqual({p.artist for p in store.list_collection_tracks("BVmanual")},
+                                     {"Manual collection artist"})
 
                     standalone = replace(second, title=second.part_title, is_standalone=True)
 
@@ -127,5 +244,60 @@ class LibraryAddNamingTests(unittest.TestCase):
                     self.assertTrue(standalone_saved.is_standalone)
                     self.assertEqual(standalone_saved.title, "Standalone name")
                     self.assertEqual(store.count_tracks(playlist), 2)
+                finally:
+                    window.close()
+
+    def test_returning_to_all_songs_after_adding_collection_clears_old_filter(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+            QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, directory)
+            app.setOrganizationName("EchoPlayTests")
+            app.setApplicationName("LibraryCollectionSwitch")
+            store = LibraryStore(Path(directory) / "library.db")
+            store.create_playlist("收藏")
+
+            def fetch_pages(track):
+                return [replace(track, part_title="第一首"),
+                        replace(track, page_number=2, part_title="第二首")]
+
+            def start_worker(_window, worker):
+                if worker.function is fetch_pages:
+                    worker.run()
+
+            with patch("echoplay.ui.main_window.load_session", return_value={}), \
+                    patch("echoplay.ui.main_window.fetch_video_pages", new=fetch_pages), \
+                    patch.object(MainWindow, "_start_worker", start_worker), \
+                    patch.object(MainWindow, "_prompt_library_names", side_effect=lambda pages: pages):
+                window = MainWindow(store)
+                try:
+                    window.show()
+                    sidebar = window.library_playlist_list
+
+                    def click_playlist(index):
+                        point = sidebar.visualItemRect(sidebar.item(index)).center()
+                        QTest.mouseClick(sidebar.viewport(), Qt.MouseButton.LeftButton, pos=point)
+                        app.processEvents()
+
+                    for skin in ("default", "excel"):
+                        window._set_skin(skin)
+                        app.processEvents()
+                        for index in (0, 1):
+                            with self.subTest(skin=skin, started_in_playlist=index == 1):
+                                click_playlist(index)
+                                window.library_filter.setText("无匹配内容")
+                                window.refresh_library(contents_changed=False)
+                                self.assertEqual(window.library_items.count(), 0)
+                                window.search_nav_button.click()
+                                track = Track(f"BV{skin}{index}", "合集", "歌手", "03:00", "", "",
+                                              video_title="合集")
+                                window.add_to_library(track)
+                                self.assertEqual(len(store.list_collection_tracks(track.bvid)), 2)
+                                click_playlist(0)
+                                self.assertIs(window.page_stack.currentWidget(), window.library_tab)
+                                self.assertEqual(window.library_title.text(), "全部歌曲")
+                                self.assertEqual(window.library_filter.text(), "")
+                                self.assertEqual(set(window.library_row_items),
+                                                 {track.playlist_id for track in store.list_tracks()})
                 finally:
                     window.close()

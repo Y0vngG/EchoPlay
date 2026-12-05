@@ -38,9 +38,11 @@ class SavedButtonTests(unittest.TestCase):
                                 else:
                                     w._clear_search_results();w._append_search_results([track,saved],1)
                                 for _ in range(3): app.processEvents()
+                                listing = w.history_results if history else w.results
                                 buttons={item.data(Qt.ItemDataRole.UserRole).bvid:
                                          w.search_result_containers[key].findChild(AddToLibraryButton)
-                                         for key,item in w.search_result_row_items.items()}
+                                         for key,item in w.search_result_row_items.items()
+                                         if item.listWidget() is listing}
                                 plus=buttons[track.bvid];check=buttons[saved.bvid]
                                 self.assertEqual(plus.text(),'+');self.assertTrue(plus.isEnabled())
                                 self.assertEqual(check.text(),'\u2714');self.assertFalse(check.isEnabled())
@@ -52,6 +54,16 @@ class SavedButtonTests(unittest.TestCase):
                                     for x, y in ((0, 10), (1, 1), (8, 8),
                                                  (normal.width()-2, 2)):
                                         self.assertEqual(added.pixelColor(x, y), normal.pixelColor(x, y))
+                                else:
+                                    plus.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+                                    idle = plus.grab().toImage()
+                                    x = round(7 * idle.devicePixelRatio())
+                                    y = idle.height() // 2
+                                    plus.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+                                    hovered = plus.grab().toImage().pixelColor(x, y)
+                                    plus.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+                                    self.assertGreater(hovered.value(), 0)
+                                    self.assertNotEqual(hovered, idle.pixelColor(x, y))
                                 with patch.object(w,'add_to_library') as add:
                                     QTest.mouseClick(check,Qt.MouseButton.LeftButton)
                                     app.processEvents()
@@ -59,7 +71,8 @@ class SavedButtonTests(unittest.TestCase):
                                 self.assertFalse(w.search_result_click_timer.isActive())
                                 original_size=plus.size()
                                 result_id=next(key for key,item in w.search_result_row_items.items()
-                                               if item.data(Qt.ItemDataRole.UserRole).bvid == track.bvid)
+                                               if item.listWidget() is listing
+                                               and item.data(Qt.ItemDataRole.UserRole).bvid == track.bvid)
                                 w.search_result_pages[result_id]=[track]
                                 QTimer.singleShot(0, lambda: app.activeModalWidget().join_button.click())
                                 QTest.mouseClick(plus,Qt.MouseButton.LeftButton)
