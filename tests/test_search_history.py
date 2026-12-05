@@ -24,17 +24,17 @@ class VisibilityEvents(QObject):
 
 
 class SearchHistoryTests(unittest.TestCase):
-    def test_six_keywords_recency_deduplication_and_restart(self):
+    def test_ten_keywords_recency_deduplication_and_restart(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'library.db'
             store = LibraryStore(path)
-            for i in range(9):
+            for i in range(12):
                 store.record_search(f'keyword {i}')
             store.record_search(' keyword 5 ')
             store.record_search('  ')
             store.record_search('https://www.bilibili.com/video/BV1')
             self.assertEqual(LibraryStore(path).list_search_history(),
-                             ['keyword 5', 'keyword 8', 'keyword 7', 'keyword 6', 'keyword 4', 'keyword 3'])
+                             [f'keyword {i}' for i in (5, 11, 10, 9, 8, 7, 6, 4, 3, 2)])
             self.assertEqual(store.list_playback_history(), [])
 
     def test_click_field_and_keyword_in_both_skins(self):
@@ -45,7 +45,7 @@ class SearchHistoryTests(unittest.TestCase):
             app.setOrganizationName('EchoPlayKeywordTests')
             app.setApplicationName('Keywords')
             store = LibraryStore(Path(d) / 'library.db')
-            for i in range(6):
+            for i in range(12):
                 store.record_search(f'keyword {i}')
             with patch('echoplay.ui.main_window.load_session', return_value={}), \
                  patch.object(MainWindow, '_start_worker') as worker:
@@ -62,7 +62,9 @@ class SearchHistoryTests(unittest.TestCase):
                             app.processEvents()
                         popup = window.search_history_popup
                         self.assertTrue(popup.isVisible())
-                        self.assertEqual(popup.model().rowCount(), 6)
+                        self.assertEqual(popup.model().rowCount(), 10)
+                        last = popup.model().index(9, 0)
+                        self.assertTrue(popup.viewport().rect().contains(popup.visualRect(last)))
                         self.assertEqual(popup.y(), window.search_input.mapTo(window,
                             window.search_input.rect().bottomLeft()).y() + 1)
                         events = VisibilityEvents()
@@ -74,6 +76,21 @@ class SearchHistoryTests(unittest.TestCase):
                         self.assertEqual(events.events, [])
                         self.assertEqual(resets.count(), 0)
                         self.assertTrue(window.search_input.hasFocus())
+                        if skin == 'default':
+                            image = window.search_input.grab().toImage()
+                            width, height = image.width(), image.height()
+                            x, y = width // 2, height // 2
+                            accent = window._theme_colors()["accent"]
+                            stroke = max(1, round(image.devicePixelRatio()))
+                            for dx, dy, step_x, step_y in (
+                                (x, 0, 0, 1), (x, height - 1, 0, -1),
+                                (0, y, 1, 0), (width - 1, y, -1, 0),
+                            ):
+                                self.assertEqual(
+                                    sum(image.pixelColor(dx + i * step_x, dy + i * step_y).name() == accent
+                                        for i in range(stroke + 1)),
+                                    stroke,
+                                )
                         self.assertEqual(window.search_input.cursor().shape(), Qt.CursorShape.IBeamCursor)
                         window.search_input.setText("typed")
                         window.search_input.setCursorPosition(2)
@@ -81,7 +98,7 @@ class SearchHistoryTests(unittest.TestCase):
                         self.assertEqual(window.search_input.text(), "tyXped")
                         self.assertTrue(popup.isVisible())
                         popup.removeEventFilter(events)
-                        index = popup.model().index(1, 0)
+                        index = last
                         keyword = index.data()
                         worker.reset_mock()
                         # Windows routes input through the native QWindow first;
@@ -98,7 +115,7 @@ class SearchHistoryTests(unittest.TestCase):
                         self.assertEqual(window.search_keyword, keyword)
                         worker.assert_called_once()
                         self.assertFalse(popup.isVisible())
-                        window._search_page_succeeded([], 1, window.search_generation)
+                        window._finish_search_request(window.search_generation)
                         QTest.mouseClick(window.search_input, Qt.MouseButton.LeftButton)
                         app.processEvents()
                         index = popup.model().index(1, 0)
@@ -120,7 +137,7 @@ class SearchHistoryTests(unittest.TestCase):
                         self.assertEqual(store.list_search_history()[0], keyword)
                         self.assertFalse(popup.isVisible())
                         worker.assert_called_once()
-                        window._search_page_succeeded([], 1, window.search_generation)
+                        window._finish_search_request(window.search_generation)
                         QTest.mouseClick(window.search_input, Qt.MouseButton.LeftButton)
                         app.processEvents()
                         QTest.keyClick(window.search_input, Qt.Key.Key_Escape)
@@ -136,7 +153,7 @@ class SearchHistoryTests(unittest.TestCase):
                         QTest.keyClick(window.search_input, Qt.Key.Key_Return)
                         self.assertFalse(popup.isVisible())
                         worker.assert_called_once()
-                        window._search_page_succeeded([], 1, window.search_generation)
+                        window._finish_search_request(window.search_generation)
                 finally:
                     window.close()
 

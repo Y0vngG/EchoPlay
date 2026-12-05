@@ -1,5 +1,6 @@
 from dataclasses import dataclass, replace
 import re
+from unicodedata import category
 
 from echoplay.models import Track
 
@@ -55,7 +56,10 @@ def _separated_phrases(phrases: list[str]) -> list[str]:
 def library_add_phrases(phrases: list[str]) -> list[str]:
     segments = _separated_phrases(phrases)
     words = [word for segment in segments for word in segment.split(" ")]
-    return _normalized_phrases(phrases + segments + words)
+    return [
+        phrase for phrase in _normalized_phrases(phrases + segments + words)
+        if len(phrase) != 1 or category(phrase)[0] not in "PS"
+    ]
 
 
 def _unquote(value: str) -> str:
@@ -144,25 +148,25 @@ def corresponding_suggestion(sample: list[str], phrases: list[str], suggestion: 
 
 def name_collection_tracks(
     pages: list[Track], collection_title: str, title: str, artist: str,
-    title_from_suggestion: bool, artist_input: str,
+    title_from_suggestion: bool, artist_overridden: bool, *, reference: Track | None = None,
 ) -> list[Track]:
-    first, *rest = pages
-    named_pages = [replace(
-        first, title=title, part_title=title, artist=artist,
-        video_title=collection_title, is_video_title_renamed=True, is_part_title_renamed=True,
-    )]
-    infer_phrases = title_from_suggestion or artist_input == "suggestion"
-    sample = suggest_library_title(first.part_title or f"P{first.page_number}").phrases if infer_phrases else []
+    if reference is None or not any(page.page_number == reference.page_number for page in pages):
+        reference = pages[0]
+    sample = (suggest_library_title(reference.part_title or f"P{reference.page_number}").phrases
+              if title_from_suggestion else [])
 
-    for page in rest:
+    named_pages = []
+    for page in pages:
+        if page.page_number == reference.page_number:
+            named_pages.append(replace(
+                page, title=title, part_title=title, artist=artist,
+                video_title=collection_title, is_video_title_renamed=True, is_part_title_renamed=True,
+            ))
+            continue
         original_title = page.part_title or f"P{page.page_number}"
-        phrases = suggest_library_title(original_title).phrases if infer_phrases else []
+        phrases = suggest_library_title(original_title).phrases if title_from_suggestion else []
         part_title = corresponding_suggestion(sample, phrases, title) if title_from_suggestion else None
-        part_artist = page.artist
-        if artist_input == "manual" and artist:
-            part_artist = artist
-        elif artist_input == "suggestion":
-            part_artist = corresponding_suggestion(sample, phrases, artist) or artist
+        part_artist = artist if artist_overridden and artist else page.artist
         named_pages.append(replace(
             page, title=part_title or original_title, artist=part_artist,
             part_title=part_title or page.part_title, video_title=collection_title,

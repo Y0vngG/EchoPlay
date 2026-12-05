@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication
+from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from echoplay.models import Track
 from echoplay.services.playback import MAX_JSON_RESPONSE_BYTES, _get_json, resolve_audio_stream
@@ -135,6 +136,52 @@ class QualitySettingsTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.directory.cleanup()
+
+    def test_initial_width_fits_the_longest_playback_status(self):
+        QSettings().setValue("appearance/skin", "default")
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("echoplay.ui.main_window.load_session", return_value={}):
+                window = MainWindow(LibraryStore(Path(directory) / "library.db"))
+            try:
+                window.show()
+                status = window.playback_status
+                window._on_media_status_changed(QMediaPlayer.MediaStatus.StalledMedia)
+                self.app.processEvents()
+                self.assertTrue(status.text().endswith(" · 等待数据"))
+                required_width = window._longest_playback_status_width()
+                self.assertGreaterEqual(status.width(), required_width)
+                window.elapsed_label.setText("1:34:23")
+                window.duration_label.setText("2:01:53")
+                self.app.processEvents()
+                self.assertGreaterEqual(status.width(), required_width)
+                window.elapsed_label.setText("00:00")
+                window.duration_label.setText("00:00")
+                if window.width() > window.minimumWidth():
+                    window.resize(window.width() - 1, window.height())
+                    self.app.processEvents()
+                    self.assertLess(status.width(), required_width)
+
+                window._set_skin("excel")
+                window.resize(window.minimumWidth(), window.height())
+                self.app.processEvents()
+                self.assertTrue(status.isVisible())
+                self.assertIs(status.parentWidget(), window.playback_info)
+                self.assertEqual(window.excel_playback_row_header.height(), window.excel_transport.height())
+
+                window.active_play_id = "buffering"
+                with patch.object(QMediaPlayer, "mediaStatus", return_value=QMediaPlayer.MediaStatus.BufferingMedia):
+                    window._on_media_buffer_progress(0.35)
+                self.assertTrue(status.text().endswith(" · 缓冲中"))
+                self.assertIn("缓冲进度 35%", status.toolTip())
+
+                error = "测试错误详情" * 20
+                with patch.object(QMessageBox, "warning") as warning:
+                    window._playback_failed(error)
+                self.assertTrue(status.text().endswith(" · 播放失败"))
+                self.assertIn(error, status.toolTip())
+                warning.assert_called_once_with(window, "播放失败", error)
+            finally:
+                window.close()
 
     def test_selection_persistence_vip_gating_and_cache_invalidation(self):
         QSettings().clear()

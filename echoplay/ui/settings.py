@@ -1,5 +1,6 @@
 """Settings page, quality preferences, shortcuts and taskbar customization."""
 
+from bisect import bisect_right
 from pathlib import Path
 import ctypes
 import hashlib
@@ -8,24 +9,26 @@ import subprocess
 import sys
 
 from PySide6.QtCore import QIODevice, QSaveFile, QSize, Qt
-from PySide6.QtGui import QIcon, QImageReader, QKeySequence, QShortcut
+from PySide6.QtGui import QGuiApplication, QIcon, QImageReader, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QFrame,
+    QLayout,
     QMessageBox,
-    QPushButton,
-    QKeySequenceEdit,
     QSizePolicy,
+    QStackedWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from echoplay.services.stream_quality import STREAM_QUALITIES, DEFAULT_STREAM_QUALITY
+from echoplay.ui.global_shortcuts import WindowsGlobalShortcuts
 from echoplay.services.taskbar import set_taskbar_identity
 from echoplay.ui.icons import (
     _create_windows_icon,
@@ -34,8 +37,15 @@ from echoplay.ui.icons import (
     _make_skin_preview_icon,
     _make_excel_skin_preview_icon,
 )
-from echoplay.ui.widgets import SmoothScrollArea, SettingsDetailLabel
+from echoplay.ui.widgets import (
+    ExcelCellPanel, ExcelSheetStack, OutlinedPushButton, OutlinedToolButton, SettingsDetailLabel,
+    SettingsOptionTile, ShortcutEditor, SmoothScrollArea,
+)
 from echoplay.version import VERSION
+
+
+_SETTINGS_TILE_WIDTH = 112
+_SETTINGS_TILE_HEIGHT = 104
 
 
 class SettingsMixin:
@@ -122,7 +132,107 @@ class SettingsMixin:
         scroll_area.viewport().setAutoFillBackground(False)
         scroll_area.setWidget(settings_content)
         layout.addWidget(scroll_area, 1)
-        return page
+        self.settings_views = QStackedWidget()
+        self.settings_views.addWidget(page)
+        self._make_excel_settings_view(settings_content_layout, appearance_description)
+        self.taskbar_icon_container.installEventFilter(self)
+        return self.settings_views
+
+    def _make_excel_settings_view(self, settings_content_layout, appearance_description):
+        height = ExcelSheetStack.cell_height
+        cells = {}
+        headings = []
+
+        def place(widget, row, column=0, rows=1, columns=12):
+            cells[widget] = (row, column, rows, columns)
+
+        def heading(text, row, columns=12):
+            label = QLabel(text)
+            label.setObjectName("excelSettingsHeading")
+            label.setContentsMargins(4, 0, 4, 0)
+            headings.append(label)
+            place(label, row, columns=columns)
+
+        heading("设置", 0)
+        heading("账号管理", 1)
+        place(self.account_avatar, 2, 0, 2, 2)
+        place(self.settings_account_label, 2, 2, 2, 7)
+        for button in (self.login_button, self.logout_button):
+            place(button, 2, 9, 2, 3)
+        heading("播放品质", 4)
+        place(self.settings_quality_description, 5, rows=2)
+        for index, button in enumerate(self.quality_buttons.values()):
+            place(button, 7, index * 4, 1, 4)
+        heading("外观", 8)
+        place(appearance_description, 9, 0, 2, 8)
+        place(self.theme_toggle, 9, 8, 2, 4)
+        heading("快捷键", 11, 9)
+        place(self.settings_shortcut_reset, 11, 9, 1, 3)
+        place(self.settings_shortcut_description, 12)
+        for index, (action, editor) in enumerate(self.shortcut_editors.items()):
+            row, side = divmod(index, 2)
+            place(self.settings_shortcut_labels[action], 13 + row, side * 6, 1, 2)
+            place(editor, 13 + row, side * 6 + 2, 1, 4)
+        row = 13 + (len(self.shortcut_editors) + 1) // 2
+        heading("软件图标", row)
+        place(self.settings_taskbar_description, row + 1)
+        self.settings_taskbar_row = row + 2
+        row += 6
+        heading("皮肤", row)
+        place(self.settings_skin_description, row + 1)
+        for index, button in enumerate(self.skin_buttons.values()):
+            place(button, row + 2, index * 3, 4, 3)
+        heading("版本说明", row + 6)
+        place(self.settings_version_description, row + 7)
+
+        self.settings_excel_row_count = row + 8
+        self.settings_excel_cells = ExcelCellPanel((height,) * self.settings_excel_row_count)
+        self.settings_excel_cells.setObjectName("excelSettingsCells")
+        for label in headings:
+            label.setParent(self.settings_excel_cells)
+            label.show()
+        self.settings_excel_controls = cells
+        self.settings_default_slots = {}
+
+        def record_slots(layout):
+            for index in range(layout.count()):
+                item = layout.itemAt(index)
+                widget = item.widget()
+                if widget in cells:
+                    self.settings_default_slots[widget] = (layout, index, layout.stretch(index), item.alignment())
+                elif widget is not None and widget.layout() is not None:
+                    record_slots(widget.layout())
+                elif item.layout() is not None:
+                    record_slots(item.layout())
+
+        record_slots(settings_content_layout)
+        self.settings_excel_scroll = SmoothScrollArea()
+        self.settings_excel_scroll.setObjectName("settingsScrollArea")
+        self.settings_excel_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.settings_excel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.settings_excel_scroll.setWidgetResizable(True)
+        self.settings_excel_scroll.setWidget(self.settings_excel_cells)
+        self.settings_views.addWidget(self.settings_excel_scroll)
+
+    def _set_excel_settings(self, excel):
+        if self.settings_views.currentIndex() == int(excel):
+            return
+        for button in self.quality_buttons.values():
+            button.setMinimumHeight(0 if excel else 38)
+        for button in self.skin_buttons.values():
+            self._size_settings_tile(button, excel)
+        if excel:
+            self.settings_views.setCurrentIndex(1)
+            self._position_taskbar_icon_tiles()
+        else:
+            self.settings_excel_cells.set_cells({})
+            slots = sorted(self.settings_default_slots.items(), key=lambda item: item[1][1])
+            for widget, (layout, index, stretch, alignment) in slots:
+                visible = not widget.isHidden()
+                layout.insertWidget(index, widget, stretch, alignment)
+                widget.setVisible(visible)
+            self.settings_views.setCurrentIndex(0)
+            self._position_taskbar_icon_tiles()
 
     def _make_version_section(self) -> QWidget:
         section = QWidget()
@@ -133,6 +243,7 @@ class SettingsMixin:
         title = QLabel("版本说明")
         title.setObjectName("settingsSectionTitle")
         description = SettingsDetailLabel(f"当前软件版本：{VERSION}")
+        self.settings_version_description = description
         description.setObjectName("settingsDescription")
         layout.addWidget(title)
         layout.addWidget(description)
@@ -151,12 +262,13 @@ class SettingsMixin:
             "360P 获取对应音视频流；1080P 获取最高可用非 HiRes 音轨；"
             "HiRes 优先获取无损音轨，需有效大会员；不可用时自动播放最高可用音质。更改后下次播放生效。"
         )
+        self.settings_quality_description = description
         description.setObjectName("settingsDescription")
         self.quality_group = QButtonGroup(section)
         self.quality_group.setExclusive(True)
         self.quality_buttons = {}
         for quality in STREAM_QUALITIES:
-            button = QPushButton(quality, section)
+            button = OutlinedPushButton(quality, section)
             button.setObjectName("streamQualityOption")
             button.setCheckable(True)
             if quality == "1080P":
@@ -200,6 +312,8 @@ class SettingsMixin:
         if self.stream_quality == quality:
             return
         self.stream_quality = quality
+        if hasattr(self, "playback_status"):
+            self._set_playback_status(self._current_playback_status, detail=self._playback_status_detail)
         if self._next_audio_prefetch is not None:
             self._next_audio_prefetch.cancel()
             self._next_audio_prefetch = None
@@ -225,6 +339,7 @@ class SettingsMixin:
         title = QLabel("皮肤")
         title.setObjectName("settingsSectionTitle")
         description = SettingsDetailLabel("选择默认样式或 Excel 工作簿样式。")
+        self.settings_skin_description = description
         description.setObjectName("settingsDescription")
         section_layout.addWidget(title)
         section_layout.addWidget(description)
@@ -235,13 +350,11 @@ class SettingsMixin:
         self.default_skin_button = self._make_skin_option(
             "default",
             "默认皮肤",
-            "当前样式（亮色与暗色）",
             _make_skin_preview_icon(),
         )
         self.excel_skin_button = self._make_skin_option(
             "excel",
             "Excel",
-            "Excel 工作簿样式",
             _make_excel_skin_preview_icon(),
         )
         self.skin_buttons[self.skin].setChecked(True)
@@ -253,19 +366,16 @@ class SettingsMixin:
         section_layout.addLayout(options)
         return section
 
-    def _make_skin_option(
-        self, skin: str, label: str, tooltip: str, icon: QIcon
-    ) -> QToolButton:
-        button = QToolButton()
+    def _make_skin_option(self, skin: str, label: str, icon: QIcon) -> QToolButton:
+        button = SettingsOptionTile()
         button.setObjectName("skinOptionTile")
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         button.setIcon(icon)
         button.setIconSize(QSize(96, 52))
         button.setText(label)
-        button.setToolTip(tooltip)
         button.setAccessibleName(label)
         button.setCheckable(True)
-        button.setFixedSize(112, 104)
+        self._size_settings_tile(button, excel=False)
         button.clicked.connect(
             lambda checked=False, selected_skin=skin: self._set_skin(
                 selected_skin
@@ -285,7 +395,8 @@ class SettingsMixin:
 
         title = QLabel("软件图标")
         title.setObjectName("settingsSectionTitle")
-        description = SettingsDetailLabel("选择后重启软件生效")
+        description = SettingsDetailLabel("选择后若不生效请重启软件。")
+        self.settings_taskbar_description = description
         description.setObjectName("settingsDescription")
         section_layout.addWidget(title)
         section_layout.addWidget(description)
@@ -293,16 +404,22 @@ class SettingsMixin:
         self.taskbar_icon_buttons: dict[str, QToolButton] = {}
         self.taskbar_icon_group = QButtonGroup(self)
         self.taskbar_icon_group.setExclusive(True)
-        self.taskbar_icon_grid = QHBoxLayout()
+        self._taskbar_icon_arrangement = None
+        self.taskbar_icon_container = QWidget()
+        self.taskbar_icon_container.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        grid_container = QVBoxLayout(self.taskbar_icon_container)
+        grid_container.setContentsMargins(0, 0, 0, 0)
+        grid_container.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        self.taskbar_icon_grid = QGridLayout()
         self.taskbar_icon_grid.setContentsMargins(0, 0, 0, 0)
         self.taskbar_icon_grid.setSpacing(10)
-        self.taskbar_icon_add_button = QToolButton()
+        grid_container.addLayout(self.taskbar_icon_grid)
+        grid_container.setAlignment(self.taskbar_icon_grid, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.taskbar_icon_add_button = OutlinedToolButton()
         self.taskbar_icon_add_button.setObjectName("taskbarIconAdd")
         self.taskbar_icon_add_button.setText("+")
         self.taskbar_icon_add_button.setToolTip("上传本地图片作为任务栏图标")
-        self.taskbar_icon_add_button.setMinimumWidth(84)
-        self.taskbar_icon_add_button.setMaximumWidth(112)
-        self.taskbar_icon_add_button.setFixedHeight(104)
+        self._size_settings_tile(self.taskbar_icon_add_button, excel=False)
         self.taskbar_icon_add_button.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
@@ -324,26 +441,22 @@ class SettingsMixin:
         selected_button.setChecked(True)
 
         self._position_taskbar_icon_tiles()
-        section_layout.addLayout(self.taskbar_icon_grid)
-        section_layout.setAlignment(
-            self.taskbar_icon_grid,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
-        )
+        section_layout.addWidget(self.taskbar_icon_container)
         return section
 
     def _add_taskbar_icon_tile(
         self, source: str, label: str, icon: QIcon
     ) -> QToolButton:
-        button = QToolButton()
+        button = SettingsOptionTile()
         button.setObjectName("taskbarIconTile")
+        if hasattr(self, "button_pointer_state"):
+            button.installEventFilter(self.button_pointer_state)
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         button.setIcon(icon)
         button.setIconSize(QSize(48, 48))
         button.setText(label)
         button.setCheckable(True)
-        button.setMinimumWidth(84)
-        button.setMaximumWidth(112)
-        button.setFixedHeight(104)
+        self._size_settings_tile(button, excel=False)
         button.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
@@ -367,12 +480,74 @@ class SettingsMixin:
         self._position_taskbar_icon_tiles()
 
     def _position_taskbar_icon_tiles(self):
+        buttons = (*self.taskbar_icon_buttons.values(), self.taskbar_icon_add_button)
+        excel = hasattr(self, "settings_excel_cells") and self.settings_views.currentIndex() == 1
+        if excel:
+            placements = self._excel_taskbar_icon_placements(len(buttons))
+        else:
+            available = self.taskbar_icon_container.width()
+            spacing = self.taskbar_icon_grid.horizontalSpacing()
+            capacity = (available + spacing) // (_SETTINGS_TILE_WIDTH + spacing)
+            columns = max(1, min(len(buttons), capacity))
+            placements = tuple(divmod(index, columns) for index in range(len(buttons)))
+        arrangement = (excel, placements)
+        if arrangement == self._taskbar_icon_arrangement:
+            return
+        self._taskbar_icon_arrangement = arrangement
+        for button in buttons:
+            self._size_settings_tile(button, excel)
         while self.taskbar_icon_grid.count():
             self.taskbar_icon_grid.takeAt(0)
-        buttons = list(self.taskbar_icon_buttons.values())
-        buttons.append(self.taskbar_icon_add_button)
+        if excel:
+            extra_rows = placements[-1][0] - self.settings_taskbar_row
+            end_of_icons = self.settings_taskbar_row + 4
+            cells = {
+                widget: (row + extra_rows if row >= end_of_icons else row, column, rows, columns)
+                for widget, (row, column, rows, columns) in self.settings_excel_controls.items()
+            }
+            cells.update(zip(buttons, placements))
+            row_heights = (ExcelSheetStack.cell_height,) * (self.settings_excel_row_count + extra_rows)
+            self.settings_excel_cells.set_cells(cells, row_heights=row_heights)
+        else:
+            for button, (row, column) in zip(buttons, placements):
+                self.taskbar_icon_grid.addWidget(button, row, column)
         for button in buttons:
-            self.taskbar_icon_grid.addWidget(button, 1)
+            button.show()
+        if not excel:
+            self.taskbar_icon_container.setFixedHeight(self.taskbar_icon_grid.minimumSize().height())
+
+    def _excel_taskbar_icon_placements(self, count):
+        edges = self.settings_excel_cells.column_edges
+        row = self.settings_taskbar_row
+        span = (len(edges) - 1) // count
+        columns = range(0, span * count, max(1, span))
+        if span and all(edges[column + span] - edges[column] > _SETTINGS_TILE_WIDTH for column in columns):
+            return tuple((row, column, 4, span) for column in columns)
+
+        first_end = bisect_right(edges, _SETTINGS_TILE_WIDTH)
+        if first_end == len(edges):
+            # The settings panel can have a provisional width before it is shown.
+            return tuple((row + 4 * line, 3 * col, 4, 3)
+                         for line, col in (divmod(index, 4) for index in range(count)))
+
+        column = 0
+        placements = []
+        for _ in range(count):
+            end = bisect_right(edges, edges[column] + _SETTINGS_TILE_WIDTH)
+            if end == len(edges):
+                row += 4
+                column, end = 0, first_end
+            placements.append((row, column, 4, end - column))
+            column = end
+        return tuple(placements)
+
+    @staticmethod
+    def _size_settings_tile(button, excel):
+        if excel:
+            button.setMinimumSize(0, 0)
+            button.setMaximumSize(16777215, 16777215)
+        else:
+            button.setFixedSize(_SETTINGS_TILE_WIDTH, _SETTINGS_TILE_HEIGHT)
 
     def _make_shortcuts_section(self) -> QWidget:
         section = QWidget()
@@ -385,20 +560,21 @@ class SettingsMixin:
         heading = QHBoxLayout()
         title = QLabel("快捷键")
         title.setObjectName("settingsSectionTitle")
-        reset_button = QPushButton("恢复默认")
+        reset_button = OutlinedPushButton("恢复默认")
+        self.settings_shortcut_reset = reset_button
         reset_button.clicked.connect(self._reset_shortcuts)
         heading.addWidget(title)
         heading.addStretch(1)
         heading.addWidget(reset_button)
         section_layout.addLayout(heading)
 
-        description = SettingsDetailLabel(
-            "支持组合键；仅在 EchoPlay 窗口处于活动状态时生效。"
-        )
+        description = SettingsDetailLabel("支持全局快捷键。")
+        self.settings_shortcut_description = description
         description.setObjectName("settingsDescription")
         section_layout.addWidget(description)
 
-        self.shortcut_editors: dict[str, QKeySequenceEdit] = {}
+        self.shortcut_editors: dict[str, ShortcutEditor] = {}
+        self.settings_shortcut_labels = {}
         self._shortcut_sequences: dict[str, QKeySequence] = {}
         self._shortcuts: dict[str, QShortcut] = {}
         grid = QGridLayout()
@@ -408,7 +584,8 @@ class SettingsMixin:
             field_layout = QVBoxLayout()
             field_layout.setSpacing(4)
             label = QLabel(label_text)
-            editor = QKeySequenceEdit()
+            self.settings_shortcut_labels[action] = label
+            editor = ShortcutEditor()
             editor.setMaximumSequenceLength(1)
             editor.setMinimumWidth(140)
             saved = self.settings.value(
@@ -608,11 +785,14 @@ class SettingsMixin:
         user32.DestroyIcon(ctypes.c_void_p(icon_handle))
 
     def _setup_shortcuts(self):
+        app = QApplication.instance()
+        self._global_shortcuts = None
+        self._shortcut_editing = False
         actions = {
             "previous": self.play_previous,
             "next": self.play_next,
             "play_pause": self.toggle_play_pause,
-            "minimize": self.showMinimized,
+            "minimize": self._toggle_window_minimized,
         }
         for action, callback in actions.items():
             sequence = self.shortcut_editors[action].keySequence()
@@ -621,6 +801,53 @@ class SettingsMixin:
             shortcut.activated.connect(callback)
             self._shortcuts[action] = shortcut
             self._shortcut_sequences[action] = sequence
+            self.shortcut_editors[action].conflictChanged.connect(self.excel_control_borders.update)
+        if app.platformName() == "windows":
+            self._global_shortcuts = WindowsGlobalShortcuts(app)
+            app.focusChanged.connect(self._update_shortcut_editing)
+            app.applicationStateChanged.connect(self._update_shortcut_editing)
+            for action in actions:
+                self._sync_global_shortcut(action)
+
+    def _update_shortcut_editing(self, *_):
+        if self._global_shortcuts is None:
+            return
+        focus = QApplication.focusWidget()
+        editing = (
+            QGuiApplication.applicationState() == Qt.ApplicationState.ApplicationActive
+            and focus is not None
+            and any(focus is editor or editor.isAncestorOf(focus)
+                    for editor in self.shortcut_editors.values())
+        )
+        if editing != self._shortcut_editing:
+            self._shortcut_editing = editing
+            for action in self._shortcuts:
+                self._sync_global_shortcut(action)
+
+    def _sync_global_shortcut(self, action, *, validate_while_editing=False):
+        registry = self._global_shortcuts
+        if registry is None:
+            return
+        registry.unregister(action)
+        shortcut = self._shortcuts[action]
+        if self._shortcut_editing and not validate_while_editing:
+            shortcut.setEnabled(False)
+            return
+        sequence = self._shortcut_sequences[action]
+        callback = None if self._shortcut_editing else shortcut.activated.emit
+        registration = registry.register(action, sequence, callback)
+        shortcut.setEnabled(not self._shortcut_editing and not registration.registered)
+        editor = self.shortcut_editors[action]
+        editor.set_windows_conflict(registration.conflict)
+        editor.setToolTip(
+            "Windows 无法注册此组合键，仅在 EchoPlay 窗口内生效。"
+            if not sequence.isEmpty() and not registration.registered else ""
+        )
+
+    def _release_global_shortcuts(self):
+        if self._global_shortcuts is not None:
+            self._global_shortcuts.close()
+            self._global_shortcuts = None
 
     def _on_shortcut_changed(self, action: str, sequence: QKeySequence):
         for other_action, other_sequence in self._shortcut_sequences.items():
@@ -643,6 +870,7 @@ class SettingsMixin:
 
         self._shortcut_sequences[action] = sequence
         self._shortcuts[action].setKey(sequence)
+        self._sync_global_shortcut(action, validate_while_editing=True)
         self.settings.setValue(
             f"shortcuts/{action}",
             sequence.toString(QKeySequence.SequenceFormat.PortableText),

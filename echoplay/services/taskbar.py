@@ -70,26 +70,3 @@ def set_taskbar_identity(window_handle, icon_path, app_id, command):
         _check(_method(store, 7, ctypes.c_long)(store))
     finally:
         _method(store, 2, wintypes.ULONG)(store)
-
-
-def taskbar_identity(window_handle):
-    """Read back Shell properties for diagnostics and native integration tests."""
-    store = _store(window_handle)
-    ole = ctypes.WinDLL("ole32")
-    ole.PropVariantClear.argtypes = [ctypes.POINTER(_Variant)]
-    ole.PropVariantClear.restype = ctypes.c_long
-    try:
-        getter = _method(store, 5, ctypes.c_long,
-                         ctypes.POINTER(_PropertyKey), ctypes.POINTER(_Variant))
-        result = {}
-        for name, pid in (("command", 2), ("icon", 3), ("name", 4), ("id", 5)):
-            value = _Variant()
-            key = _key(pid)
-            _check(getter(store, ctypes.byref(key), ctypes.byref(value)))
-            try:
-                result[name] = value.value.text if value.vt == 31 else None
-            finally:
-                ole.PropVariantClear(ctypes.byref(value))
-        return result
-    finally:
-        _method(store, 2, wintypes.ULONG)(store)

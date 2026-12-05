@@ -1,15 +1,25 @@
+from collections import OrderedDict
 from dataclasses import replace
+from enum import Enum
+from math import ceil
 from time import monotonic
 import logging
 from random import shuffle
+import re
 import sqlite3
+import sys
+from typing import TYPE_CHECKING
+from urllib.parse import urlencode
 
 from PySide6.QtCore import (
+    QByteArray,
     QCollator,
     QStringListModel,
     QIODevice,
     QEvent,
     QLocale,
+    QPoint,
+    QRect,
     QSettings,
     QSize,
     Qt,
@@ -21,9 +31,9 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
-    QFontMetrics,
     QGuiApplication,
     QIcon,
+    QImage,
     QPainter,
     QPainterPath,
     QPalette,
@@ -31,10 +41,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
     QButtonGroup,
-    QDialog,
-    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -48,7 +57,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSlider,
     QSizePolicy,
-    QSplitter,
+    QSpacerItem,
     QStackedWidget,
     QToolButton,
     QVBoxLayout,
@@ -64,6 +73,10 @@ from echoplay.library_naming import (
 from echoplay.models import Track
 from echoplay.services.auth import clear_session, load_session, save_session
 from echoplay.services.bilibili import (
+    SEARCH_PAGE_URL,
+    SEARCH_PAUSE_MESSAGES,
+    SEARCH_VERIFICATION_MESSAGE,
+    BilibiliError,
     fetch_account_avatar,
     fetch_account_profile,
     fetch_cover,
@@ -79,35 +92,74 @@ from echoplay.services.playback import (
 )
 from echoplay.services.prefetch import AudioPrefetch
 from echoplay.services.range_audio import RangeAudioDevice
+from echoplay.services.single_instance import activate_window
 from echoplay.services.stream_quality import STREAM_QUALITIES, DEFAULT_STREAM_QUALITY
-from echoplay.storage import LibraryStore
-from echoplay.ui.icons import _set_taskbar_large_icon, _asset_path, _make_control_icon
+from echoplay.storage import LibraryStore, PLAYBACK_HISTORY_LIMIT
+from echoplay.ui.icons import _set_taskbar_large_icon, _asset_path, _make_brand_logo, _make_control_icon
 from echoplay.ui.library_add_dialog import LibraryAddDialog
 from echoplay.ui.library_helpers import item_for_widget
 from echoplay.ui.playback_queue_popup import PlaybackQueuePopup
 from echoplay.ui.settings import SettingsMixin
 from echoplay.ui.theme import ThemeMixin
 from echoplay.ui.widgets import (
-    ExcelLibraryGridLayout,
+    ExcelCellPanel,
+    ExcelDetailListWidget,
+    ExcelPlaybackCell,
+    PlaybackStatusLabel,
+    OutlinedPushButton,
+    OutlinedToolButton,
+    ButtonPointerState,
+    DialogControlOutlines,
+    ExcelControlBorders,
+    ExcelPageGrid,
     ThemeToggle,
     ExcelSheetStack,
     ExcelSheetRowHeader,
+    ExcelSidebar,
     ExcelRibbonImage,
     SmoothScrollListWidget,
     SmoothScrollArea,
     SettingsDetailLabel,
     MarqueeLabel,
-    EasterEggLabel,
     SearchResultRow,
     SearchResultContainer,
     SearchResultDetails,
+    SearchInput,
     RecentSearchPopup,
     AddToLibraryButton,
     ExcelSearchListWidget,
-    ExcelPlaylistListWidget,
     ExcelLibraryListWidget,
+    LibraryColumnHeader,
+    worksheet_column_edges,
 )
 from echoplay.ui.workers import Worker
+from echoplay.ui.window_frame import WindowTitleBar, WindowsWindowFrame
+
+if TYPE_CHECKING:
+    from echoplay.ui.login_dialog import BilibiliLoginDialog
+
+
+_BVID_PATTERN = re.compile(r"BV[0-9A-Za-z]{10}")
+_PLAYBACK_INFO_MIN_WIDTH = 112
+_LIBRARY_COVER_RETRY_SECONDS = 15
+
+
+class _PlaybackStatus(Enum):
+    READY = "就绪"
+    RESOLVING = "解析中"
+    LOADING = "正在加载"
+    DECODING = "解码中"
+    AUDIO_READY = "音频就绪"
+    BUFFERING = "缓冲中"
+    SEEKING = "跳转中"
+    SEEK_PAUSED = "跳转暂停"
+    WAITING_FOR_DATA = "等待数据"
+    LOADING_PARTS = "正在获取分 P…"
+    PLAYING = "正在播放"
+    PAUSED = "已暂停"
+    STOPPED = "已停止"
+    ENDED = "播放已结束"
+    FAILED = "播放失败"
 
 
 class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
@@ -127,7 +179,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         "previous": "上一首",
         "next": "下一首",
         "play_pause": "播放/暂停",
-        "minimize": "最小化界面",
+        "minimize": "最小化/恢复窗口",
     }
     TASKBAR_ICON_PRESETS = (
         ("current", "EchoPlay", "echoplay.png"),
@@ -168,10 +220,19 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.metadata_pool.setMaxThreadCount(2)
         self._result_epoch = 0
         self._cover_requests = set()
+        self._history_cover_requests = set()
+        self._history_result_epoch = 0
+        self._displayed_history: tuple[Track, ...] = ()
+        self._library_cover_pending: set[str] = set()
+        self._library_cover_retry_after: dict[str, float] = {}
+        self._library_cover_timer = QTimer(self)
+        self._library_cover_timer.setSingleShot(True)
+        self._library_cover_timer.timeout.connect(self._load_visible_library_covers)
         self._workers: set[Worker] = set()
         self._next_audio_prefetch = None
         self._preloaded_audio = None
         self.cover_labels: dict[str, list[QLabel]] = {}
+        self.history_cover_labels: dict[str, list[QLabel]] = {}
         self.audio_output = QAudioOutput(self)
         self.audio_output.setVolume(0.70)
         self.media_devices = QMediaDevices(self)
@@ -194,6 +255,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.playlist: list[Track] = []
         self._playback_uses_library_scope = False
         self._playback_library_scope: int | str | None = None
+        self._playback_result_tracks: tuple[Track, ...] | None = None
+        self._pending_result_playback_item: QListWidgetItem | None = None
         # An empty tail stays visible as an empty queue until the next round.
         self._playback_queue_tail: list[tuple[str, int, bool]] | None = None
         self._shuffle_playlist_ids: set[tuple[str, int, bool]] = set()
@@ -204,6 +267,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.pending_play_id: str | None = None
         self.active_play_id: str | None = None
         self.library_row_items: dict[tuple[str, int, bool], QListWidgetItem] = {}
+        self._library_scope_cache = OrderedDict()
+        self._displayed_library_tracks: list[Track] | None = None
         self.library_collection_bvids: set[str] = set()
         self.selected_library_playlist_id: int | None = None
         self.library_by_artist = False
@@ -218,13 +283,29 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.search_result_page_panels: dict[int, QWidget] = {}
         self.search_result_page_lists: dict[int, QListWidget] = {}
         self.search_result_pages: dict[int, list[Track]] = {}
+        self._video_pages_cache: OrderedDict[str, list[Track]] = OrderedDict()
+        self._video_page_requests = {}
         self.search_result_pages_pending: set[int] = set()
-        self.search_result_pages_queue: list[QListWidgetItem] = []
         self.search_result_pages_active: set[int] = set()
+        self._search_page_prefetch_failures: set[int] = set()
+        self._search_page_prefetch_timer = QTimer(self)
+        self._search_page_prefetch_timer.setSingleShot(True)
+        self._search_page_prefetch_timer.setInterval(50)
+        self._search_page_prefetch_timer.timeout.connect(self._prefetch_search_result_pages)
         self.search_keyword: str | None = None
+        self._search_request_keyword: str | None = None
+        self._search_result_keyword: str | None = None
+        self._remaining_search_keywords: list[str] = []
+        self._search_attempt_error: str | None = None
         self.search_generation = 0
         self.next_search_page = 1
         self._search_request_generation: int | None = None
+        self._search_manual_retry_page: int | None = None
+        self._search_auto_retry_page: int | None = None
+        self._search_verification_retry_timer = QTimer(self)
+        self._search_verification_retry_timer.setSingleShot(True)
+        self._search_verification_retry_timer.setInterval(1500)
+        self._search_verification_retry_timer.timeout.connect(self._retry_search_page)
         self.search_has_more = False
         self._library_add_request: object | None = None
         self.search_result_bvids: set[str] = set()
@@ -242,7 +323,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.account_is_vip = False
         self._account_avatar_ready = False
         self.setWindowTitle("EchoPlay powered by Young G")
-        self.resize(980, 700)
         self.setMinimumSize(800, 550)
         self.settings = QSettings()
         saved_quality = self.settings.value("playback/stream_quality", DEFAULT_STREAM_QUALITY, type=str)
@@ -296,118 +376,68 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
         root = QWidget()
         root.setObjectName("mainRoot")
-        layout = QVBoxLayout(root)
+        self.window_title_bar = None
+        if sys.platform == "win32":
+            window_layout = QVBoxLayout(root)
+            window_layout.setContentsMargins(0, 0, 0, 0)
+            window_layout.setSpacing(0)
+            self._window_layout = window_layout
+            self.window_title_bar = WindowTitleBar(self)
+            window_layout.addWidget(self.window_title_bar)
+            body_root = QWidget()
+            window_layout.addWidget(body_root, 1)
+        else:
+            body_root = root
+        layout = QVBoxLayout(body_root)
         self.root_layout = layout
-        layout.setContentsMargins(28, 22, 28, 18)
-        layout.setSpacing(14)
         self.excel_ribbon = self._make_excel_ribbon()
         self.excel_ribbon.setParent(root)
         self.excel_ribbon.setVisible(self.skin == "excel")
         layout.addWidget(self.excel_ribbon)
+        self.excel_ribbon.installEventFilter(self)
 
         self.settings_account_label = SettingsDetailLabel(parent=root)
         self.account_avatar = QLabel(root)
         self.account_avatar.setObjectName("accountAvatar")
         self.account_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.account_avatar.setFixedSize(40, 40)
-        self.login_button = QPushButton(root)
+        self.login_button = OutlinedPushButton(root)
         self.login_button.clicked.connect(self.open_login_dialog)
-        self.logout_button = QPushButton("退出登录", root)
+        self.logout_button = OutlinedPushButton("退出登录", root)
         self.logout_button.clicked.connect(self.logout_bilibili)
         self.theme_toggle = ThemeToggle(self.theme, root)
         self.theme_toggle.themeChanged.connect(self._set_theme)
 
-        self.default_header = QWidget(root)
-        self.default_header.setFixedHeight(24)
-        header = QHBoxLayout(self.default_header)
-        header.setContentsMargins(9, 0, 9, 0)
-        header.setSpacing(12)
-        title = EasterEggLabel(
-            "EchoPlay",
-            "我Chovy！你给我听好的啊！！！！！",
-            10,
-        )
-        title.setObjectName("brandTitle")
-        brand_subtitle = QLabel("让喜欢的音乐，随时播放")
-        brand_subtitle.setObjectName("brandSubtitle")
-        header.addWidget(title, 0, Qt.AlignmentFlag.AlignVCenter)
-        header.addStretch(1)
-        header.addWidget(
-            brand_subtitle,
-            0,
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-        )
         self._update_account_status()
-        layout.addWidget(self.default_header)
-
-        self.excel_column_header_row = self._make_excel_column_header_row()
-        self.excel_column_header_row.setParent(root)
-        self.excel_column_header_row.setVisible(self.skin == "excel")
-        layout.addWidget(self.excel_column_header_row)
 
         self.search_tab = self._make_search_tab()
         self.library_tab = self._make_library_tab()
         self.settings_tab = self._make_settings_tab()
+        self.history_tab = self._make_history_tab()
         self.page_stack = ExcelSheetStack()
         self.page_stack.setObjectName("pageStack")
-        for page in (self.search_tab, self.library_tab, self.settings_tab):
+        for page in (self.search_tab, self.library_tab, self.settings_tab, self.history_tab):
             self.page_stack.addWidget(page)
 
-        navigation = QGridLayout()
-        navigation.setSpacing(10)
-        navigation.setContentsMargins(0, 0, 0, 0)
-        self.navigation_layout = navigation
-        self.navigation_group = QButtonGroup(self)
-        self.navigation_group.setExclusive(True)
-        self.search_nav_button = QPushButton()
-        self.library_nav_button = QPushButton()
-        self.settings_nav_button = QPushButton()
-        for button, label in (
-            (self.search_nav_button, "查找"),
-            (self.library_nav_button, "曲库"),
-            (self.settings_nav_button, "设置"),
-        ):
-            button.setToolTip(label)
-            button.setAccessibleName(label)
-        for index, button in enumerate(
-            (
-                self.search_nav_button,
-                self.library_nav_button,
-                self.settings_nav_button,
-            )
-        ):
-            button.setObjectName("navigationTab")
-            button.setCheckable(True)
-            button.setMinimumHeight(44)
-            button.setIconSize(QSize(22, 22))
-            button.setSizePolicy(
-                QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
-            )
-            button.toggled.connect(self._refresh_navigation_icons)
-            self.navigation_group.addButton(button, index)
-            navigation.addWidget(button, 0, index * 4, 1, 4)
-        for column in range(12):
-            navigation.setColumnStretch(column, 1)
-        self.navigation_group.idClicked.connect(self.page_stack.setCurrentIndex)
-        self.library_nav_button.setChecked(True)
+        self.sidebar = self._make_sidebar()
         self.page_stack.setCurrentWidget(self.library_tab)
 
-        self.excel_title_row = self._make_excel_title_row()
-        self.excel_title_row.setParent(root)
-        self.excel_title_row.setVisible(self.skin == "excel")
-        self.excel_navigation_row_number = self._make_excel_row_number("2")
-        self.excel_navigation_row_number.setParent(root)
-        self.excel_navigation_row_number.setFixedHeight(
-            ExcelSheetStack.cell_height
-        )
-        self.excel_navigation_row_number.setVisible(self.skin == "excel")
-        navigation_row = QWidget()
-        navigation_row.setObjectName("excelNavigationRow")
-        navigation_row_layout = QHBoxLayout(navigation_row)
-        navigation_row_layout.setContentsMargins(0, 0, 0, 0)
-        navigation_row_layout.setSpacing(0)
-        navigation_row_layout.addWidget(self.excel_navigation_row_number)
-        navigation_row_layout.addLayout(navigation, 1)
+        self.excel_headers = ExcelCellPanel((18, ExcelSheetStack.cell_height), 15)
+        self.excel_corner = QLabel("◢", self.excel_headers)
+        self.excel_corner.setObjectName("excelColumnHeader")
+        self.excel_corner.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.excel_column_labels = []
+        for index in range(14):
+            label = QLabel(chr(ord("A") + index), self.excel_headers)
+            label.setObjectName("excelColumnHeader")
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.excel_column_labels.append(label)
+        self.excel_first_row_number = ExcelSheetRowHeader(self.excel_headers, first_row=1)
+        self.excel_first_row_number.setFixedHeight(ExcelSheetStack.cell_height)
+        self.excel_first_row_number.setAccessibleName("1")
+        self.excel_sheet_title = QLabel("EchoPlay", self.excel_headers)
+        self.excel_sheet_title.setObjectName("excelSheetTitle")
+        self.excel_sheet_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         sheet_content = QWidget()
         sheet_content_layout = QHBoxLayout(sheet_content)
@@ -418,6 +448,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.excel_row_header.setVisible(self.skin == "excel")
         sheet_content_layout.addWidget(self.excel_row_header)
         sheet_content_layout.addWidget(self.page_stack, 1)
+        self.excel_sheet_content_layout = sheet_content_layout
         self.excel_sheet_content = sheet_content
 
         self.excel_content_scroll_area = SmoothScrollArea()
@@ -431,26 +462,135 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.page_stack.currentChanged.connect(
             self._update_excel_sheet_content_minimum_height
         )
-        self.page_stack.currentChanged.connect(self._sync_search_sheet_scroll)
+        self.page_stack.currentChanged.connect(lambda _: self._search_page_prefetch_timer.start())
 
         self.excel_sheet_area = QWidget()
         self.excel_sheet_area.setObjectName("excelSheetArea")
         self.excel_sheet_layout = QVBoxLayout(self.excel_sheet_area)
         self.excel_sheet_layout.setContentsMargins(0, 0, 0, 0)
-        self.excel_sheet_layout.setSpacing(10)
-        self.excel_sheet_layout.addWidget(self.excel_title_row)
-        self.excel_sheet_layout.addWidget(navigation_row)
+        self.excel_sheet_layout.setSpacing(0)
+        self.excel_top_padding = QWidget()
+        self.excel_top_padding.setObjectName("excelTopPadding")
+        self.excel_top_padding.setFixedHeight(0)
+        self.excel_sheet_layout.addWidget(self.excel_top_padding)
+        self.excel_sheet_layout.addWidget(self.excel_headers, 0, Qt.AlignmentFlag.AlignLeft)
         self.excel_sheet_layout.addWidget(self.excel_content_scroll_area, 1)
-        layout.addWidget(self.excel_sheet_area, 1)
+
+        body = QHBoxLayout()
+        self.body_layout = body
+        body.setSpacing(0)
+        body.addWidget(self.sidebar)
+        body.addWidget(self.excel_sheet_area, 1)
+        layout.addLayout(body, 1)
         layout.addWidget(self._make_playback_bar())
+        self.excel_grid_timer = QTimer(self)
+        self.excel_grid_timer.setSingleShot(True)
+        self.excel_grid_timer.timeout.connect(self._sync_excel_grid_columns)
+        self.excel_content_viewport = self.excel_content_scroll_area.viewport()
+        self.excel_content_viewport.installEventFilter(self)
+        self.excel_sheet_content.installEventFilter(self)
+        self._excel_column_geometry = None
+        for sheet in (self.page_stack, self.excel_search_view, self.excel_history_view,
+                      self.library_excel_view, self.settings_excel_cells):
+            sheet.installEventFilter(self)
         self.setCentralWidget(root)
+        self.button_pointer_state = ButtonPointerState(self)
+        self.dialog_control_outlines = DialogControlOutlines(self)
+        QGuiApplication.instance().installEventFilter(self.dialog_control_outlines)
+        for button in self.findChildren(QAbstractButton):
+            button.installEventFilter(self.button_pointer_state)
+        outline_cells = (
+            self.search_nav_button, self.sidebar_history_button, self.settings_nav_button,
+            *self.library_browse_modes.buttons(), self.excel_sheet_title,
+            self.search_input, self.history_search_input, self.library_filter,
+        )
+        self.excel_control_borders = ExcelControlBorders(
+            root, outline_cells, (self.excel_search_layout, self.excel_history_layout, self.library_excel_layout),
+            self.library_playlist_list, self.add_playlist_button,
+            self.settings_excel_scroll, (self.taskbar_icon_group, self.skin_option_group),
+        )
         self._setup_shortcuts()
         self._apply_theme()
         self.media_player.seekableChanged.connect(self.progress_slider.setEnabled)
         self.progress_slider.setEnabled(False)
         self.refresh_library()
+        self._size_initial_window_for_playback_status()
+        if self.window_title_bar is not None and QGuiApplication.platformName() == "windows":
+            self._windows_frame = WindowsWindowFrame(self, self.window_title_bar)
+            self._windows_frame.install()
+        geometry = self.settings.value("window/geometry")
+        if isinstance(geometry, QByteArray) and self.restoreGeometry(geometry):
+            if self.isMinimized():
+                self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+            self._reserve_playback_status_space()
         if self.bilibili_cookies.get("SESSDATA"):
             self._fetch_account_profile()
+
+    def _make_sidebar(self):
+        sidebar = ExcelSidebar(self.library_playlist_list, self.add_playlist_button)
+        sidebar.setObjectName("appSidebar")
+        layout = QVBoxLayout(sidebar)
+        self.sidebar_layout = layout
+
+        self.sidebar_brand = QWidget()
+        brand = QHBoxLayout(self.sidebar_brand)
+        brand.setContentsMargins(4, 4, 0, 10)
+        brand.setSpacing(8)
+        self.sidebar_logo = QLabel()
+        self.sidebar_logo.setFixedSize(26, 26)
+        self.sidebar_logo.installEventFilter(self)
+        brand.addWidget(self.sidebar_logo)
+        title = QLabel("EchoPlay")
+        title.setObjectName("brandTitle")
+        brand.addWidget(title, 1)
+        layout.addWidget(self.sidebar_brand)
+
+        self.navigation_group = QButtonGroup(self)
+        self.search_nav_button = QPushButton("发现")
+        self.library_nav_button = QPushButton("曲库", sidebar)
+        self.library_nav_button.hide()
+        self.settings_nav_button = QPushButton("设置")
+        self.sidebar_history_button = QPushButton("浏览记录")
+        for button, page in (
+            (self.search_nav_button, self.search_tab),
+            (self.library_nav_button, self.library_tab),
+            (self.sidebar_history_button, self.history_tab),
+            (self.settings_nav_button, self.settings_tab),
+        ):
+            button.setCheckable(True)
+            self.navigation_group.addButton(button, self.page_stack.indexOf(page))
+            button.toggled.connect(self._refresh_navigation_icons)
+            button.setObjectName("navigationTab")
+            button.setAccessibleName(button.text())
+            if button is not self.library_nav_button:
+                layout.addWidget(button)
+        self.navigation_group.idClicked.connect(self._open_sidebar_page)
+        self.page_stack.currentChanged.connect(self._sync_sidebar_selection)
+
+        self.sidebar_separator = QFrame()
+        self.sidebar_separator.setObjectName("sidebarSeparator")
+        self.sidebar_separator.setFixedHeight(1)
+        self.sidebar_section_spacing = QSpacerItem(0, 6)
+        layout.addItem(self.sidebar_section_spacing)
+        layout.addWidget(self.sidebar_separator)
+        self.sidebar_list_spacing = QSpacerItem(0, 6)
+        layout.addItem(self.sidebar_list_spacing)
+        layout.addWidget(self.library_playlist_sidebar, 1)
+        layout.addStretch()
+        return sidebar
+
+    def _open_sidebar_page(self, index: int):
+        page = self.page_stack.widget(index)
+        if page is self.history_tab:
+            self.show_playback_history()
+        elif page is self.library_tab:
+            self._open_library_view()
+        else:
+            self.page_stack.setCurrentIndex(index)
+
+    def _sync_sidebar_selection(self, index: int):
+        self.navigation_group.button(index).setChecked(True)
+        self._sync_library_sidebar_highlight()
 
     def _set_theme(self, theme: str):
         self.theme = theme
@@ -479,6 +619,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _theme_colors(self):
         dark = self.theme == "dark"
         if self.skin == "excel":
+            hover_color = QColor("#333333" if dark else "#e2f0d9")
             return {
                 "window": "#202020" if dark else "#f3f3f3",
                 "panel": "#292929" if dark else "#ffffff",
@@ -486,7 +627,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 "muted": "#b0b0b0" if dark else "#666666",
                 "border": "#505050" if dark else "#c6c6c6",
                 "accent": "#21a366" if dark else "#217346",
-                "hover": "#333333" if dark else "#e2f0d9",
+                "hover": hover_color.name(),
+                "hover_color": hover_color,
                 "cover": "#333333" if dark else "#e7e6e6",
                 "badge": "#333333" if dark else "#e2f0d9",
                 "progress_track": "#505050" if dark else "#d9e2d3",
@@ -496,6 +638,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 "scroll_hover": "#6eb58d" if dark else "#347a51",
                 "scroll_pressed": "#91cea9" if dark else "#215c3a",
             }
+        hover_color = QColor(255, 255, 255, 18) if dark else QColor(30, 45, 70, 18)
         return {
             "window": "#171a21" if dark else "#f5f6f8",
             "panel": "#222733" if dark else "#ffffff",
@@ -503,7 +646,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             "muted": "#a0a8b7" if dark else "#69717d",
             "border": "#3b4352" if dark else "#d8dce4",
             "accent": "#586fe8" if dark else "#3978d4",
-            "hover": "rgba(255, 255, 255, 18)" if dark else "rgba(30, 45, 70, 18)",
+            "hover": "rgba({}, {}, {}, {})".format(*hover_color.getRgb()),
+            "hover_color": hover_color,
             "cover": "#303745" if dark else "#e9edf3",
             "badge": "#39445a" if dark else "#e8edf7",
             "progress_track": "#303846" if dark else "#c5ccd6",
@@ -514,6 +658,10 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             "scroll_pressed": "#91a0f5" if dark else "#25569f",
         }
 
+    def _refresh_sidebar_logo(self):
+        logo = self.sidebar_logo
+        logo.setPixmap(_make_brand_logo(logo.width(), logo.devicePixelRatioF(), self.theme == "dark"))
+
     def _refresh_navigation_icons(self, *_):
         colors = self._theme_colors()
         muted = QColor(colors["muted"])
@@ -522,13 +670,15 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             (self.search_nav_button, "search"),
             (self.library_nav_button, "library"),
             (self.settings_nav_button, "settings"),
+            (self.sidebar_history_button, "history"),
         ):
             color = accent if button.isChecked() else muted
-            button.setIcon(_make_control_icon(name, color))
+            button.setIcon(QIcon() if self.skin == "excel" else _make_control_icon(name, color))
 
     def _refresh_play_pause_icon(self):
         is_playing = self.play_pause_action == "pause"
-        color = QColor(self._theme_colors()["foreground"])
+        colors = self._theme_colors()
+        color = QColor(colors["foreground"] if self.skin == "excel" else "#ffffff")
         action_label = (
             "暂停"
             if is_playing
@@ -594,11 +744,12 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._set_playback_order(self.playback_order_options[order_id][0])
 
     def _set_playback_order(self, mode: str):
-        if mode not in self.playback_order_icons:
+        if mode not in self.playback_order_buttons:
             raise ValueError(f"Unknown playback order: {mode}")
         if mode != self.playback_order:
             self._playback_queue_tail = None
             self._shuffle_remaining.clear()
+            self._shuffle_playlist_ids.clear()
         self.playback_order = mode
         self._refresh_playback_order_icons()
         self._refresh_playback_queue_popup()
@@ -610,6 +761,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if order_id < 0:
             return "列表循环"
         return self.playback_order_options[order_id][0]
+
+    def _effective_playback_order(self) -> str:
+        if self._playback_result_tracks is not None and len(self._playback_result_tracks) == 1:
+            return "单曲循环"
+        return self._selected_playback_order()
 
     def toggle_mute(self):
         if self.volume_slider.value() > 0:
@@ -627,70 +783,88 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             _asset_path("assets", "excel_ribbon_dark.png"),
         )
 
-    @staticmethod
-    def _make_excel_column_header_row() -> QWidget:
-        row = QWidget()
-        row.setObjectName("excelColumnHeaderRow")
-        grid = QGridLayout(row)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(0)
-        corner = QLabel()
-        corner.setObjectName("excelRowHeader")
-        corner.setFixedWidth(28)
-        grid.addWidget(corner, 0, 0)
-        for column in range(12):
-            label = QLabel(chr(ord("A") + column))
-            label.setObjectName("excelColumnHeader")
-            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            label.setFixedHeight(18)
-            grid.addWidget(label, 0, column + 1)
-            grid.setColumnStretch(column + 1, 1)
-        return row
+    def _queue_excel_grid_sync(self, *_):
+        if self.skin == "excel":
+            self.excel_grid_timer.start(0)
 
-    @classmethod
-    def _make_excel_title_row(cls) -> QWidget:
-        row = QWidget()
-        row.setObjectName("excelTitleRow")
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        row_number = cls._make_excel_row_number("1")
-        row_number.setFixedHeight(ExcelSheetStack.cell_height)
-        layout.addWidget(row_number)
+    def _excel_window_height_base(self):
+        return (self.height() - self.excel_content_scroll_area.contentsRect().height()
+                - self.excel_top_padding.height())
 
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(0)
-        title = QLabel("EchoPlay")
-        title.setObjectName("excelTitleCell")
-        title.setAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        title.setContentsMargins(2, 0, 0, 0)
-        title.setFixedHeight(ExcelSheetStack.cell_height)
-        title.setMinimumWidth(0)
-        title.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
-        )
-        grid.addWidget(title, 0, 0)
-        for column in range(1, 12):
-            blank_cell = QLabel()
-            blank_cell.setObjectName("excelBlankCell")
-            blank_cell.setFixedHeight(ExcelSheetStack.cell_height)
-            grid.addWidget(blank_cell, 0, column)
-        for column in range(12):
-            grid.setColumnStretch(column, 1)
-        layout.addLayout(grid, 1)
-        return row
+    def _snap_excel_window_height(self, height):
+        base = self._excel_window_height_base()
+        step = ExcelSheetStack.cell_height
+        minimum = max(0, (self.minimumHeight() - base + step - 1) // step)
+        maximum = max(minimum, (self.maximumHeight() - base) // step)
+        rows = (height - base + step // 2) // step
+        return base + max(minimum, min(rows, maximum)) * step
 
-    @staticmethod
-    def _make_excel_row_number(number: str) -> QLabel:
-        label = QLabel(number)
-        label.setObjectName("excelRowNumber")
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        label.setFixedWidth(28)
-        label.setFixedHeight(36)
-        return label
+    def _sync_excel_window_height(self):
+        if not self.isVisible() or self.isMinimized():
+            return
+        self.centralWidget().layout().activate()
+        self.root_layout.activate()
+        if self.isMaximized() or self.isFullScreen():
+            # The monitor sets the window height. Keep any remainder above the sheet.
+            height = (self.height() - self._excel_window_height_base()) % ExcelSheetStack.cell_height
+            if self.excel_top_padding.height() != height:
+                self.excel_top_padding.setFixedHeight(height)
+                self.excel_sheet_layout.activate()
+            return
+        if self.excel_top_padding.height():
+            self.excel_top_padding.setFixedHeight(0)
+            self.excel_sheet_layout.activate()
+        height = self._snap_excel_window_height(self.height())
+        if height != self.height():
+            self.resize(self.width(), height)
+
+    def _sync_excel_grid_columns(self):
+        if self.skin != "excel":
+            return
+        self._sync_excel_column_geometry()
+        self._sync_excel_window_height()
+        visible_rows = self.excel_content_viewport.height() // ExcelSheetStack.cell_height
+        self.excel_playback_row_header.set_first_row(self.excel_row_header.first_row + visible_rows)
+
+    def _sync_excel_column_geometry(self):
+        gutter = self.excel_row_header.width()
+        scrollbar_width = self.results.verticalScrollBar().sizeHint().width()
+        width = self.excel_sheet_content.width() - gutter - scrollbar_width
+        if width < 14 or self._excel_column_geometry == (width, gutter):
+            return
+        self._excel_column_geometry = width, gutter
+        worksheet_edges = worksheet_column_edges(width, 14)
+        sidebar_width = worksheet_edges[2]
+        self.sidebar.setProperty("firstColumnWidth", worksheet_edges[1])
+        for column in range(2):
+            self.library_browse_modes.button(column).setFixedWidth(
+                worksheet_edges[column + 1] - worksheet_edges[column]
+            )
+        if self.sidebar.width() != sidebar_width:
+            self.sidebar.setFixedWidth(sidebar_width)
+            self.excel_playback_info.setFixedWidth(sidebar_width)
+            self.excel_sheet_content_layout.activate()
+        edges = tuple(edge - sidebar_width for edge in worksheet_edges[2:])
+        for grid in (self.excel_search_layout, self.excel_history_layout, self.library_excel_layout):
+            grid.set_column_edges(edges)
+        self.settings_excel_cells.set_column_edges(edges)
+        self._position_taskbar_icon_tiles()
+        self.excel_headers.set_column_edges((0, *(gutter + edge for edge in worksheet_edges)))
+        if self.excel_headers.cell_rect_for(self.excel_first_row_number) is None:
+            headers = {label: (0, index + 1, 1, 1)
+                       for index, label in enumerate(self.excel_column_labels)}
+            headers[self.excel_corner] = (0, 0, 1, 1)
+            headers[self.excel_first_row_number] = (1, 0, 1, 1)
+            headers[self.excel_sheet_title] = (1, 1, 1, 2)
+            self.excel_headers.set_cells(headers)
+        for listing in (self.results, self.history_results, self.library_items):
+            listing.setProperty("worksheetColumns", tuple(edge - 1 for edge in edges[1:]))
+            listing.viewport().update()
+        self.excel_transport.set_column_edges(edges)
+        if self.excel_transport.cell_rect_for(self.previous_button) is None:
+            self._place_excel_playback_controls()
+        self.excel_transport.parentWidget().layout().activate()
+        self.excel_control_borders.update()
 
     @staticmethod
     def _make_excel_row_header() -> ExcelSheetRowHeader:
@@ -699,28 +873,23 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _make_search_tab(self) -> QWidget:
         page = QStackedWidget()
         page.setObjectName("searchPage")
-        self.search_default_view = QWidget()
-        self.search_default_view.setObjectName("searchDefaultView")
-        layout = QVBoxLayout(self.search_default_view)
+        default_view = QWidget()
+        default_view.setObjectName("searchDefaultView")
+        layout = QVBoxLayout(default_view)
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(8)
         title = QLabel("发现")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("搜索 B 站音源，找到喜欢的内容后加入曲库。")
-        subtitle.setObjectName("pageSubtitle")
         heading = QHBoxLayout()
         heading.addWidget(title, 0, Qt.AlignmentFlag.AlignBottom)
         heading.addStretch(1)
-        heading.addWidget(
-            subtitle, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom
-        )
         layout.addLayout(heading)
 
         self.search_controls = QWidget()
         self.search_controls_layout = QHBoxLayout(self.search_controls)
         self.search_controls_layout.setContentsMargins(0, 0, 0, 0)
         self.search_controls_layout.setSpacing(10)
-        self.search_input = QLineEdit()
+        self.search_input = SearchInput()
         self.search_input.setObjectName("searchInput")
         self.search_input.setPlaceholderText("搜索关键词，或粘贴 B 站视频链接")
         self.search_input.returnPressed.connect(self.search)
@@ -732,48 +901,43 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.search_input.setCursor(Qt.CursorShape.IBeamCursor)
         self.search_input.installEventFilter(self)
         self.search_history_model.setStringList(self.store.list_search_history())
-        self.search_button = QPushButton()
+        self.search_button = OutlinedPushButton()
         self.search_button.setToolTip('\u67e5\u627e')
         self.search_button.setAccessibleName('\u67e5\u627e')
         self.search_button.setObjectName("searchButton")
         self.search_button.clicked.connect(self.search)
-        self.history_button = QPushButton()
-        self.history_button.setToolTip('\u5386\u53f2\u8bb0\u5f55')
-        self.history_button.setAccessibleName('\u5386\u53f2\u8bb0\u5f55')
-        self.history_button.setObjectName("searchButton")
-        self.history_button.clicked.connect(self.show_playback_history)
         self._history_recorded_play_id = None
         self._record_current_play_in_history = False
         self.search_controls_layout.addWidget(self.search_input, 1)
-        self.search_controls_layout.addWidget(self.history_button)
         self.search_controls_layout.addWidget(self.search_button)
         layout.addWidget(self.search_controls)
 
         self.search_status = QLabel("输入关键词开始查找。建议登录 B 站账号。")
         self.search_status.setObjectName("excelSearchStatusCell")
+        self.search_status.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse | Qt.TextInteractionFlag.LinksAccessibleByKeyboard
+        )
+        self.search_status.linkActivated.connect(self._activate_search_status_link)
         layout.addWidget(self.search_status)
 
-        self.results = ExcelSearchListWidget()
-        self.results.setObjectName("searchResults")
-        self.results.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.results.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.results.itemDoubleClicked.connect(self.play_search_result)
-        self.results.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.results.customContextMenuRequested.connect(self.show_search_result_context_menu)
-        self.results.verticalScrollBar().valueChanged.connect(self._sync_search_sheet_scroll)
+        self.results = self._make_result_list()
         self.results.verticalScrollBar().valueChanged.connect(
             self._maybe_load_next_search_page
         )
+        self.results.scrolled_beyond_bottom.connect(self._load_next_search_page)
         layout.addWidget(self.results, 1)
 
         self.search_default_layout = layout
-        page.addWidget(self.search_default_view)
+        page.addWidget(default_view)
 
         self.excel_search_view = QWidget()
         self.excel_search_view.setObjectName("excelSearchView")
-        self.excel_search_layout = QGridLayout(self.excel_search_view)
-        self.excel_search_layout.setContentsMargins(0, 0, 0, 0)
-        self.excel_search_layout.setSpacing(0)
+        self.excel_search_layout = ExcelPageGrid(self.excel_search_view, self.results)
+        self.excel_search_input_tail = []
+        for _ in range(3):
+            cell = QLabel()
+            cell.setObjectName("excelSearchBlankCell")
+            self.excel_search_input_tail.append(cell)
         title_cell = QLabel("发现")
         title_cell.setObjectName("excelSearchTitleCell")
         title_cell.setAlignment(
@@ -781,100 +945,106 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         )
         title_cell.setContentsMargins(4, 0, 0, 0)
         title_cell.setFixedHeight(ExcelSheetStack.cell_height)
-        self.excel_search_layout.addWidget(title_cell, 0, 0)
-        for column in range(1, 12):
+        self.excel_search_layout.addWidget(title_cell, 0, 0, 1, 2)
+        for column in range(2, 12):
             blank_cell = QLabel()
             blank_cell.setObjectName("excelSearchBlankCell")
             blank_cell.setFixedHeight(ExcelSheetStack.cell_height)
             self.excel_search_layout.addWidget(blank_cell, 0, column)
-        self.excel_search_layout.addWidget(
-            self.search_status, 2, 0, 1, 12
-        )
-        self.excel_search_layout.addWidget(self.results, 3, 0, 1, 12)
         for column in range(12):
             self.excel_search_layout.setColumnStretch(column, 1)
         self.excel_search_layout.setRowStretch(3, 1)
         page.addWidget(self.excel_search_view)
         return page
 
-    def _set_excel_search_page(self, excel: bool):
-        target_view = (
-            self.excel_search_view if excel else self.search_default_view
-        )
-        self.search_controls_layout.removeWidget(self.search_input)
-        self.search_controls_layout.removeWidget(self.history_button)
-        self.search_controls_layout.removeWidget(self.search_button)
-        self.search_default_layout.removeWidget(self.search_status)
-        self.search_default_layout.removeWidget(self.results)
-        self.excel_search_layout.removeWidget(self.search_input)
-        self.excel_search_layout.removeWidget(self.history_button)
-        self.excel_search_layout.removeWidget(self.search_button)
-        self.excel_search_layout.removeWidget(self.search_status)
-        self.excel_search_layout.removeWidget(self.results)
+    def _make_result_list(self):
+        listing = ExcelSearchListWidget()
+        listing.setObjectName("searchResults")
+        listing.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        listing.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        listing.itemDoubleClicked.connect(self.play_search_result)
+        listing.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        listing.customContextMenuRequested.connect(self.show_search_result_context_menu)
+        listing.verticalScrollBar().valueChanged.connect(lambda _: self._search_page_prefetch_timer.start())
+        return listing
+
+    def _make_history_tab(self):
+        page = QStackedWidget()
+        normal = QWidget()
+        self.history_default_layout = QVBoxLayout(normal)
+        self.history_default_layout.setContentsMargins(18, 14, 18, 14)
+        self.history_default_layout.setSpacing(8)
+        title = QLabel("浏览记录")
+        title.setObjectName("pageTitle")
+        self.history_default_layout.addWidget(title)
+        self.history_search_input = SearchInput()
+        self.history_search_input.setObjectName("searchInput")
+        self.history_search_input.setAccessibleName("搜索浏览记录")
+        self.history_search_input.setPlaceholderText("搜索浏览记录")
+        self.history_search_input.textChanged.connect(self._filter_playback_history)
+        self.history_default_layout.addWidget(self.history_search_input)
+        self.history_status = QLabel("暂无浏览记录。播放发现中的结果后会自动记录。")
+        self.history_status.setObjectName("excelSearchStatusCell")
+        self.history_default_layout.addWidget(self.history_status)
+        self.history_results = self._make_result_list()
+        self.history_default_layout.addWidget(self.history_results, 1)
+        page.addWidget(normal)
+
+        self.excel_history_view = QWidget()
+        self.excel_history_view.setObjectName("excelSearchView")
+        grid = ExcelPageGrid(self.excel_history_view, self.history_results)
+        self.excel_history_layout = grid
+        title_cell = QLabel("浏览记录")
+        title_cell.setObjectName("excelSearchTitleCell")
+        title_cell.setContentsMargins(4, 0, 0, 0)
+        title_cell.setFixedHeight(ExcelSheetStack.cell_height)
+        grid.addWidget(title_cell, 0, 0, 1, 2)
+        for column in range(12):
+            grid.setColumnStretch(column, 1)
+            if column >= 2:
+                blank = QLabel()
+                blank.setObjectName("excelSearchBlankCell")
+                grid.addWidget(blank, 0, column)
+        grid.setRowStretch(3, 1)
+        page.addWidget(self.excel_history_view)
+        return page
+
+    def _set_excel_history_page(self, excel: bool):
+        if self.history_tab.currentIndex() == int(excel):
+            return
+        for widget in (self.history_search_input, self.history_status, self.history_results):
+            self.history_default_layout.removeWidget(widget)
+            self.excel_history_layout.removeWidget(widget)
         if excel:
-            for widget in (
-                self.search_input,
-                self.search_button,
-                self.history_button,
-                self.search_status,
-                self.results,
-            ):
-                widget.setParent(self.excel_search_view)
-            self.excel_search_layout.addWidget(self.search_input, 1, 0, 1, 10)
-            self.excel_search_layout.addWidget(self.history_button, 1, 10)
-            self.excel_search_layout.addWidget(self.search_button, 1, 11)
-            self.excel_search_layout.addWidget(
-                self.search_status, 2, 0, 1, 12
-            )
-            self.excel_search_layout.addWidget(
-                self.results, 3, 0, 1, 12
-            )
+            self.excel_history_layout.addWidget(self.history_search_input, 1, 0, 1, 12)
+            self.excel_history_layout.addWidget(self.history_status, 2, 0, 1, 12)
+            self.excel_history_layout.addWidget(self.history_results, 3, 0, 1, 12)
         else:
-            self.search_input.setParent(self.search_controls)
-            self.history_button.setParent(self.search_controls)
-            self.search_button.setParent(self.search_controls)
-            self.search_status.setParent(self.search_default_view)
-            self.results.setParent(self.search_default_view)
+            self.history_default_layout.addWidget(self.history_search_input)
+            self.history_default_layout.addWidget(self.history_status)
+            self.history_default_layout.addWidget(self.history_results, 1)
+        self.history_tab.setCurrentIndex(int(excel))
+
+    def _set_excel_search_page(self, excel: bool):
+        if self.search_tab.currentIndex() == int(excel):
+            return
+        if excel:
+            self.excel_search_layout.addWidget(self.search_input, 1, 0, 1, 8)
+            self.excel_search_layout.addWidget(self.search_button, 1, 8)
+            for column, cell in enumerate(self.excel_search_input_tail, 9):
+                self.excel_search_layout.addWidget(cell, 1, column)
+            self.excel_search_layout.addWidget(self.search_status, 2, 0, 1, 12)
+            self.excel_search_layout.addWidget(self.results, 3, 0, 1, 12)
+        else:
             self.search_controls_layout.addWidget(self.search_input, 1)
-            self.search_controls_layout.addWidget(self.history_button)
             self.search_controls_layout.addWidget(self.search_button)
             self.search_default_layout.addWidget(self.search_status)
             self.search_default_layout.addWidget(self.results, 1)
-        self.search_tab.setCurrentWidget(target_view)
-        self.search_status.setVisible(not excel or not self.search_result_row_items)
-        for item in self.search_result_row_items.values():
-            container = self.search_result_containers[id(item)]
-            row = container.findChild(SearchResultRow)
-            row.set_excel(excel)
-            container.set_excel(excel, self._theme_colors()["border"])
-            container.layout().setSpacing(0 if excel else 6)
-            pages = self.search_result_pages.get(id(item))
-            if pages is not None:
-                self._populate_search_result_pages(item, pages)
-
-    def _sync_search_sheet_scroll(self, *_):
-        if self.skin == "excel" and hasattr(self, "history_button"):
-            width = max(1, self.excel_search_view.width() // 12)
-            self.history_button.setFixedWidth(width)
-            self.search_button.setFixedWidth(width)
-        if not hasattr(self, "excel_row_header"):
-            return
-        active = self.skin == "excel" and self.page_stack.currentWidget() is self.search_tab
-        library_active = self.skin == "excel" and self.page_stack.currentWidget() is self.library_tab
-        offset = self.results.verticalScrollBar().value() if active else (
-            self.library_items.verticalScrollBar().value() if library_active else 0
-        )
-        self.excel_row_header.setProperty("searchScrollOffset", offset)
-        # These leading rows are fixed-height cells. Using their known height
-        # also avoids stale geometry while a skin change is being laid out.
-        top = (2 + int(not self.search_status.isHidden())) * ExcelSheetStack.cell_height if active else 0
-        if library_active:
-            top = 2 * ExcelSheetStack.cell_height
-        self.excel_row_header.setProperty("searchFixedHeight", max(0, top))
-        self.excel_row_header.update()
+        self.search_tab.setCurrentIndex(int(excel))
 
     def show_search_result_context_menu(self, position):
-        item = self.results.itemAt(position)
+        listing = self.sender() or self.results
+        item = listing.itemAt(position)
         track = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
         if not isinstance(track, Track):
             return
@@ -882,7 +1052,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         play = menu.addAction("播放")
         add = menu.addAction("加入曲库")
         pages = menu.addAction("展开 / 收起分 P")
-        action = menu.exec(self.results.viewport().mapToGlobal(position))
+        action = menu.exec(listing.viewport().mapToGlobal(position))
         if action == play:
             self.play_search_result(item)
         elif action == add:
@@ -897,68 +1067,20 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if self.library_tab.currentWidget() is target_view:
             return
 
-        self.library_playlist_layout.removeWidget(self.library_playlist_header)
-        self.library_playlist_layout.removeWidget(self.library_playlist_list)
         self.library_content_controls.removeWidget(self.library_filter)
-        self.library_content_layout.removeWidget(self.library_items)
-        self.library_excel_layout.removeWidget(self.library_playlist_header)
+        self.library_default_view.layout().removeWidget(self.library_items)
         self.library_excel_layout.removeWidget(self.library_filter)
-        self.library_excel_layout.removeWidget(self.library_playlist_list)
         self.library_excel_layout.removeWidget(self.library_items)
-        self.library_excel_layout.removeWidget(self.add_playlist_button)
-        self.library_playlist_header_layout.removeWidget(self.add_playlist_button)
 
         if excel:
-            for widget in (
-                self.library_playlist_header,
-                self.add_playlist_button,
-                self.library_filter,
-                self.library_playlist_list,
-                self.library_items,
-            ):
-                widget.setParent(self.library_excel_view)
-            self._place_excel_library_header()
-            self.library_excel_layout.addWidget(
-                self.library_filter, 1, 2, 1, 8
-            )
-            self.library_excel_layout.addWidget(
-                self.library_playlist_list, 2, 0, 1, 2
-            )
-            self.library_excel_layout.addWidget(
-                self.library_items, 2, 2, 1, 8
-            )
+            self.library_excel_layout.addWidget(self.library_filter, 1, 0, 1, 12)
+            self.library_excel_layout.addWidget(self.library_items, 2, 0, 1, 12)
         else:
-            self.add_playlist_button.setParent(self.library_playlist_header)
-            self.library_playlist_header_layout.addWidget(self.add_playlist_button)
-            self.library_playlist_header.setParent(
-                self.library_playlist_sidebar
-            )
-            self.library_filter.setParent(self.library_default_content)
-            self.library_playlist_list.setParent(
-                self.library_playlist_sidebar
-            )
-            self.library_items.setParent(self.library_default_content)
-            self.library_playlist_layout.insertWidget(
-                0, self.library_playlist_header
-            )
-            self.library_playlist_layout.addWidget(
-                self.library_playlist_list, 1
-            )
             self.library_content_controls.addWidget(self.library_filter, 1)
-            self.library_content_layout.insertWidget(
-                1, self.library_items, 1
-            )
+            self.library_default_view.layout().insertWidget(2, self.library_items, 1)
         self.library_tab.setCurrentWidget(target_view)
-        self.add_playlist_button.setVisible(not self.library_by_artist)
-
-    def _place_excel_library_header(self):
-        layout = self.library_excel_layout
-        layout.removeWidget(self.library_playlist_header)
-        layout.removeWidget(self.add_playlist_button)
-        layout.addWidget(self.library_playlist_header, 1, 0, 1, 2 if self.library_by_artist else 1)
-        if not self.library_by_artist:
-            # Match the actual sheet column independently of the nested header layout.
-            layout.addWidget(self.add_playlist_button, 1, 1)
+        self.library_filter.show()
+        self.library_items.show()
 
     def _make_library_tab(self) -> QWidget:
         page = QStackedWidget()
@@ -966,60 +1088,45 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.library_default_view = QWidget()
         self.library_default_view.setObjectName("libraryDefaultView")
         layout = QVBoxLayout(self.library_default_view)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(8)
-        title = QLabel("曲库")
-        title.setObjectName("pageTitle")
-        subtitle = QLabel("收藏在这里，随时回到喜欢的音乐。")
-        subtitle.setObjectName("pageSubtitle")
-        heading = QHBoxLayout()
-        heading.addWidget(title, 0, Qt.AlignmentFlag.AlignBottom)
-        heading.addStretch(1)
-        heading.addWidget(
-            subtitle, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom
-        )
-        layout.addLayout(heading)
+        layout.setContentsMargins(24, 20, 24, 12)
+        layout.setSpacing(6)
 
         playlist_sidebar = QWidget()
-        playlist_sidebar.setMinimumWidth(155)
-        playlist_sidebar.setMaximumWidth(230)
         playlist_layout = QVBoxLayout(playlist_sidebar)
-        playlist_layout.setContentsMargins(0, 0, 8, 0)
-        playlist_layout.setSpacing(8)
-        self.library_playlist_header = QWidget()
-        self.library_playlist_header.setObjectName(
-            "libraryPlaylistHeader"
-        )
-        playlist_heading = QHBoxLayout(self.library_playlist_header)
-        playlist_heading.setContentsMargins(0, 0, 0, 0)
-        playlist_heading.setSpacing(4)
-        playlist_title = QLabel("歌单")
-        playlist_title.setObjectName("settingsSectionTitle")
-        self.library_playlist_title = playlist_title
-        self.library_browse_button = QToolButton()
-        self.library_browse_button.setObjectName("libraryBrowseButton")
-        self.library_browse_button.setFixedSize(24, 24)
-        self.library_browse_button.setIconSize(QSize(16, 16))
-        self.library_browse_button.setToolTip("按歌手浏览")
-        self.library_browse_button.setAccessibleName("按歌手浏览")
-        self.library_browse_button.clicked.connect(self._toggle_library_browse_mode)
-        self.add_playlist_button = QToolButton()
+        playlist_layout.setContentsMargins(0, 0, 0, 0)
+        playlist_layout.setSpacing(4)
+        mode_switch = QFrame()
+        mode_switch.setObjectName("libraryBrowseModes")
+        mode_layout = QHBoxLayout(mode_switch)
+        mode_layout.setContentsMargins(1, 1, 1, 1)
+        mode_layout.setSpacing(0)
+        self.library_browse_modes = QButtonGroup(mode_switch)
+        self.library_mode_layout = mode_layout
+        for index, text in enumerate(("按歌单", "按歌手")):
+            button = QPushButton(text)
+            button.setObjectName("libraryBrowseMode")
+            button.setCheckable(True)
+            button.setFixedHeight(28)
+            self.library_browse_modes.addButton(button, index)
+            mode_layout.addWidget(button, 1)
+        self.library_browse_modes.button(int(self.library_by_artist)).setChecked(True)
+        self.library_browse_modes.idClicked.connect(self._open_library_browse_mode)
+        playlist_layout.addWidget(mode_switch)
+
+        self.add_playlist_button = OutlinedPushButton("新建歌单")
         self.add_playlist_button.setObjectName("playlistAddButton")
-        self.add_playlist_button.setText("+")
-        self.add_playlist_button.setFixedSize(34, 34)
+        self.add_playlist_button.setIconSize(QSize(21, 18))
         self.add_playlist_button.setToolTip("新建歌单")
         self.add_playlist_button.setAccessibleName("新建歌单")
         self.add_playlist_button.clicked.connect(self._create_library_playlist)
-        playlist_heading.addWidget(playlist_title)
-        playlist_heading.addWidget(self.library_browse_button, alignment=Qt.AlignmentFlag.AlignVCenter)
-        playlist_heading.addStretch()
-        playlist_heading.addWidget(self.add_playlist_button)
-        self.library_playlist_header_layout = playlist_heading
-        playlist_layout.addWidget(self.library_playlist_header)
-        self.library_playlist_layout = playlist_layout
-        self.library_playlist_sidebar = playlist_sidebar
-        self.library_playlist_list = ExcelPlaylistListWidget()
+        self.add_playlist_button.setFixedHeight(32)
+        self.add_playlist_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.library_playlist_list = SmoothScrollListWidget()
         self.library_playlist_list.setObjectName("libraryPlaylistList")
+        self.library_playlist_list.setMouseTracking(True)
+        self.library_playlist_list.viewport().setMouseTracking(True)
+        self.library_playlist_list.setIconSize(QSize(18, 18))
+        self.library_playlist_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.library_playlist_list.setSelectionMode(
             QAbstractItemView.SelectionMode.SingleSelection
         )
@@ -1029,71 +1136,59 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.library_playlist_list.itemSelectionChanged.connect(
             self._on_library_playlist_selected
         )
+        self.library_playlist_list.itemClicked.connect(self._open_library_view)
+        self.library_playlist_list.itemActivated.connect(self._open_library_view)
         self.library_playlist_list.customContextMenuRequested.connect(
             self.show_library_playlist_context_menu
         )
         playlist_layout.addWidget(self.library_playlist_list, 1)
+        playlist_layout.addWidget(self.add_playlist_button)
+        playlist_layout.addStretch()
+        self.library_playlist_sidebar = playlist_sidebar
 
-        library_content = QWidget()
-        library_content_layout = QVBoxLayout(library_content)
-        library_content_layout.setContentsMargins(0, 0, 0, 0)
-        library_content_layout.setSpacing(8)
         controls = QHBoxLayout()
+        self.library_title = MarqueeLabel("全部歌曲")
+        self.library_title.setObjectName("pageTitle")
+        self.library_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        controls.addWidget(self.library_title, 1)
         self.library_filter = QLineEdit()
         self.library_filter.setObjectName("libraryFilter")
         self.library_filter.setPlaceholderText("筛选当前歌单")
+        self.library_filter.setMaximumWidth(280)
         self._library_filter_timer = QTimer(self)
         self._library_filter_timer.setSingleShot(True)
         self._library_filter_timer.setInterval(180)
         self._library_filter_timer.timeout.connect(lambda: self.refresh_library(contents_changed=False))
         self.library_filter.textChanged.connect(lambda _text: self._library_filter_timer.start())
         controls.addWidget(self.library_filter, 1)
-        library_content_layout.addLayout(controls)
+        layout.addLayout(controls)
         self.library_content_controls = controls
-        self.library_content_layout = library_content_layout
-        self.library_default_content = library_content
         self.library_items = ExcelLibraryListWidget()
         self.library_items.setObjectName("libraryItems")
         # Keep the worksheet width stable when filtering reduces the item count.
         self.library_items.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
-        # This is a sibling of the viewport so scrolling viewport children can
-        # never move or cover the worksheet's permanent column boundary.
-        self.library_column_border = QFrame(self.library_items)
-        self.library_column_border.setObjectName("libraryColumnBorder")
-        self.library_column_border.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.library_column_border.hide()
-        self.library_items.verticalScrollBar().valueChanged.connect(self._sync_search_sheet_scroll)
+        self.library_items.verticalScrollBar().valueChanged.connect(
+            lambda _value: self._schedule_library_covers()
+        )
         self.library_items.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.library_items.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.library_items.setMouseTracking(True)
-        self.library_items.viewport().setMouseTracking(True)
-        self.library_items.viewport().installEventFilter(self)
+        self.library_viewport = self.library_items.viewport()
+        self.library_viewport.setMouseTracking(True)
+        self.library_viewport.installEventFilter(self)
         self.library_items.itemDoubleClicked.connect(self.play_library_track)
         self.library_items.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.library_items.customContextMenuRequested.connect(self.show_library_context_menu)
-        library_content_layout.addWidget(self.library_items, 1)
+        self.library_columns = LibraryColumnHeader(self.library_items)
+        layout.addWidget(self.library_columns)
+        layout.addWidget(self.library_items, 1)
         self.library_status = QLabel()
         self.library_status.setObjectName("mutedText")
-        library_content_layout.addWidget(self.library_status)
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setObjectName("librarySplitter")
-        splitter.setHandleWidth(7)
-        splitter.setChildrenCollapsible(False)
-        splitter.addWidget(playlist_sidebar)
-        splitter.addWidget(library_content)
-        splitter.setCollapsible(0, True)
-        splitter.setCollapsible(1, False)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([190, 700])
-        layout.addWidget(splitter, 1)
+        layout.addWidget(self.library_status)
 
         self.library_excel_view = QWidget()
         self.library_excel_view.setObjectName("excelLibraryView")
-        self.library_excel_layout = ExcelLibraryGridLayout(self.library_excel_view)
-        self.library_items.sheet_layout = self.library_excel_layout
-        self.library_excel_layout.setContentsMargins(0, 0, 0, 0)
-        self.library_excel_layout.setSpacing(0)
+        self.library_excel_layout = ExcelPageGrid(self.library_excel_view, self.library_items)
         title_cell = QLabel("曲库")
         title_cell.setObjectName("excelLibraryTitleCell")
         title_cell.setAlignment(
@@ -1101,33 +1196,39 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         )
         title_cell.setFixedHeight(ExcelSheetStack.cell_height)
         self.library_excel_layout.addWidget(title_cell, 0, 0)
-        for column in range(1, len(ExcelSheetStack.library_column_weights)):
+        for column in range(1, 12):
             blank_cell = QLabel()
             blank_cell.setObjectName("excelLibraryBlankCell")
             blank_cell.setFixedHeight(ExcelSheetStack.cell_height)
             self.library_excel_layout.addWidget(blank_cell, 0, column)
-        for column, weight in enumerate(
-            ExcelSheetStack.library_column_weights
-        ):
-            self.library_excel_layout.setColumnStretch(column, weight)
+        for column in range(12):
+            self.library_excel_layout.setColumnStretch(column, 1)
         self.library_excel_layout.setRowStretch(2, 1)
         page.addWidget(self.library_default_view)
         page.addWidget(self.library_excel_view)
         self._refresh_library_playlists()
         return page
 
-    def _toggle_library_browse_mode(self):
-        self.library_by_artist = not self.library_by_artist
-        self.library_playlist_title.setText("歌手" if self.library_by_artist else "歌单")
-        browse_action = "按歌单浏览" if self.library_by_artist else "按歌手浏览"
-        self.library_browse_button.setToolTip(browse_action)
-        self.library_browse_button.setAccessibleName(browse_action)
+    def _open_library_browse_mode(self, mode: int):
+        self._set_library_browse_mode(bool(mode))
+        self._open_library_view()
+
+    def _open_library_view(self):
+        if (not self.library_by_artist and self.selected_library_playlist_id is None
+                and self.library_filter.text()):
+            self.library_filter.clear()
+            self.refresh_library(contents_changed=False)
+        self.page_stack.setCurrentWidget(self.library_tab)
+
+    def _set_library_browse_mode(self, by_artist: bool):
+        if self.library_by_artist == by_artist:
+            return
+        self.library_by_artist = by_artist
+        self.library_browse_modes.button(int(by_artist)).setChecked(True)
         self.library_filter.setPlaceholderText("筛选当前歌手的歌曲" if self.library_by_artist else "筛选当前歌单")
         self.library_filter.clear()
         self.add_playlist_button.setVisible(not self.library_by_artist)
-        if self.skin == "excel":
-            self._place_excel_library_header()
-        if not self._playback_uses_library_scope:
+        if self._playback_follows_library_view():
             self._playback_queue_tail = None
         if self.library_by_artist:
             self._refresh_library_artists()
@@ -1151,7 +1252,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if selected_item is not None:
             sidebar.setCurrentItem(selected_item)
         sidebar.blockSignals(was_blocked)
-        self._update_library_playlist_item_sizes()
+        self._update_library_playlist_rows()
         return selected_item.data(Qt.ItemDataRole.UserRole) if selected_item is not None else None
 
     def _refresh_library_playlists(self):
@@ -1170,19 +1271,33 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         return self.selected_library_artist if self.library_by_artist else self.selected_library_playlist_id
 
     def _set_library_playlist_id(self, playlist_id: int | None):
-        if playlist_id != self.selected_library_playlist_id and not self._playback_uses_library_scope:
-            self._playback_queue_tail = None
+        if playlist_id == self.selected_library_playlist_id:
+            return
         self.selected_library_playlist_id = playlist_id
+        if playlist_id is None:
+            self.library_filter.clear()
+        if self._playback_follows_library_view():
+            self._playback_queue_tail = None
 
-    def _update_library_playlist_item_sizes(self):
-        height = (
-            ExcelSheetStack.cell_height if self.skin == "excel" else -1
+    def _update_library_playlist_rows(self):
+        listing = self.library_playlist_list
+        height = ExcelSheetStack.cell_height if self.skin == "excel" else 32
+        listing.setMaximumHeight(listing.count() * height)
+        text_color = QColor(self._theme_colors()["foreground"])
+        excel = self.skin == "excel"
+        collection_icon = _make_control_icon(
+            "artist" if self.library_by_artist else "playlist", text_color
         )
-        for index in range(self.library_playlist_list.count()):
-            item = self.library_playlist_list.item(index)
-            item.setSizeHint(
-                QSize(0, height) if height > 0 else QSize()
-            )
+        all_songs_icon = _make_control_icon("music_note", text_color)
+        for index in range(listing.count()):
+            item = listing.item(index)
+            item.setSizeHint(QSize(0, height))
+            icon = collection_icon if self.library_by_artist or index else all_songs_icon
+            item.setIcon(QIcon() if excel else icon)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter if excel else Qt.AlignmentFlag.AlignLeft
+                                  | Qt.AlignmentFlag.AlignVCenter)
+        # Recompute the scroll range after the sidebar has its final viewport height.
+        QTimer.singleShot(0, listing, listing.doItemsLayout)
 
     def _on_library_playlist_selected(self):
         item = self.library_playlist_list.currentItem()
@@ -1193,7 +1308,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             return
         if self.library_by_artist:
             self.selected_library_artist = selected
-            if not self._playback_uses_library_scope:
+            if self._playback_follows_library_view():
                 self._playback_queue_tail = None
         else:
             self._set_library_playlist_id(selected)
@@ -1234,6 +1349,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._set_library_playlist_id(playlist_id)
         self._refresh_library_playlists()
         self.refresh_library()
+        self.page_stack.setCurrentWidget(self.library_tab)
 
     def _rename_library_playlist(self):
         playlist_id = self.selected_library_playlist_id
@@ -1258,6 +1374,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             QMessageBox.warning(self, "重命名失败", str(exc))
             return
         self._refresh_library_playlists()
+        self.library_title.setText(name)
 
     def _delete_library_playlist(self):
         playlist_id = self.selected_library_playlist_id
@@ -1290,57 +1407,64 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         bar = QFrame()
         bar.setObjectName("playbackBar")
         bar.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
-        layout = QVBoxLayout(bar)
-        layout.setContentsMargins(14, 8, 14, 8)
-        main_row = QHBoxLayout()
-        track_info = QVBoxLayout()
+        bar_layout = QHBoxLayout(bar)
+        bar_layout.setContentsMargins(0, 0, 0, 0)
+        self.playback_layout_stack = QStackedWidget()
+        bar_layout.addWidget(self.playback_layout_stack)
+        standard = QWidget()
+        self.playback_layout_stack.addWidget(standard)
+        main_row = QHBoxLayout(standard)
+        self.playback_row = main_row
+        main_row.setContentsMargins(14, 8, 14, 8)
+        main_row.setSpacing(8)
+        self.playback_info = QWidget()
+        self.playback_info.setMinimumWidth(_PLAYBACK_INFO_MIN_WIDTH)
+        track_info = QVBoxLayout(self.playback_info)
+        track_info.setContentsMargins(0, 0, 0, 0)
+        track_info.setSpacing(1)
         self.playback_title = MarqueeLabel("尚未播放")
         self.playback_title.setStyleSheet("font-weight: 600;")
-        self.playback_title.clicked.connect(
-            self._navigate_to_current_track_in_library
-        )
         self.playback_title.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
-        self.playback_details = QLabel("选择曲库中的视频开始播放")
-        self.playback_details.setObjectName("mutedText")
-        self.playback_details.setSizePolicy(
+        self.playback_artist = QLabel("—")
+        self.playback_artist.setTextFormat(Qt.TextFormat.PlainText)
+        self.playback_artist.setObjectName("mutedText")
+        self.playback_artist.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
-        details_row = QHBoxLayout()
-        details_row.addWidget(self.playback_details, 1)
-        self.playback_status = QLabel("就绪")
+        self.playback_status = PlaybackStatusLabel()
+        self.playback_status.setTextFormat(Qt.TextFormat.PlainText)
         self.playback_status.setObjectName("mutedText")
-        self.playback_status.setFixedWidth(120)
-        self.playback_status.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        details_row.addWidget(self.playback_status)
+        self.playback_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._set_playback_status(_PlaybackStatus.READY)
         track_info.addWidget(self.playback_title)
-        track_info.addLayout(details_row)
-        self.play_pause_button = QPushButton()
+        track_info.addWidget(self.playback_artist)
+        track_info.addWidget(self.playback_status)
+        self.play_pause_button = OutlinedPushButton()
         self.play_pause_action = "play"
         self.play_pause_button.setObjectName("playbackControlButton")
+        self.play_pause_button.setProperty("primaryTransport", True)
         self.play_pause_button.setIconSize(QSize(22, 22))
         self.play_pause_button.setToolTip("继续")
         self.play_pause_button.setAccessibleName("继续")
         self.play_pause_button.setEnabled(False)
         self.play_pause_button.clicked.connect(self.toggle_play_pause)
-        self.previous_button = QPushButton()
+        self.previous_button = OutlinedPushButton()
         self.previous_button.setObjectName("playbackControlButton")
         self.previous_button.setIconSize(QSize(22, 22))
         self.previous_button.setToolTip("上一首")
         self.previous_button.setAccessibleName("上一首")
         self.previous_button.setEnabled(False)
         self.previous_button.clicked.connect(self.play_previous)
-        self.next_button = QPushButton()
+        self.next_button = OutlinedPushButton()
         self.next_button.setObjectName("playbackControlButton")
         self.next_button.setIconSize(QSize(22, 22))
         self.next_button.setToolTip("下一首")
         self.next_button.setAccessibleName("下一首")
         self.next_button.setEnabled(False)
         self.next_button.clicked.connect(self.play_next)
-        self.volume_button = QToolButton()
+        self.volume_button = OutlinedToolButton()
         self.volume_button.setObjectName("volumeButton")
         self.volume_button.setIconSize(QSize(22, 22))
         self.volume_button.setFixedSize(32, 32)
@@ -1361,7 +1485,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             else max(1, min(100, saved_nonzero_volume))
         )
         self.volume_slider.setValue(initial_volume)
-        self.volume_slider.setFixedWidth(110)
+        self.volume_slider.setFixedWidth(76)
         self.volume_slider.valueChanged.connect(self.set_volume)
         self.set_volume(self.volume_slider.value())
         self.playback_order = "列表循环"
@@ -1370,14 +1494,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             ("单曲循环", "repeat_one"),
             ("随机播放", "shuffle"),
         )
-        self.playback_order_icons = dict(self.playback_order_options)
         self.playback_order_buttons: dict[str, QToolButton] = {}
         self.playback_order_group = QButtonGroup(self)
         self.playback_order_group.setExclusive(True)
-        for order_id, (mode, icon_name) in enumerate(
-            self.playback_order_options
-        ):
-            button = QToolButton()
+        for order_id, (mode, _) in enumerate(self.playback_order_options):
+            button = OutlinedToolButton()
             button.setObjectName("playbackOrderButton")
             button.setCheckable(True)
             button.setIconSize(QSize(22, 22))
@@ -1389,9 +1510,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.playback_order_group.idClicked.connect(
             self._set_playback_order_by_id
         )
-        self.playback_queue_button = QToolButton()
+        self.playback_queue_button = OutlinedToolButton()
         self.playback_queue_button.setObjectName("playbackQueueButton")
-        self.playback_queue_button.setFixedSize(32, 32)
         self.playback_queue_button.setIconSize(QSize(22, 22))
         self.playback_queue_button.setToolTip("待播列表")
         self.playback_queue_button.setAccessibleName("待播列表")
@@ -1400,20 +1520,13 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.playback_queue_popup.tracks.itemDoubleClicked.connect(self._play_queued_track)
         saved_order = self.settings.value("playback/order", "列表循环", type=str)
         self._set_playback_order(
-            saved_order if saved_order in self.playback_order_icons else "列表循环"
+            saved_order if saved_order in self.playback_order_buttons else "列表循环"
         )
-        main_row.addLayout(track_info, 1)
-        main_row.addWidget(self.previous_button)
-        main_row.addWidget(self.play_pause_button)
-        main_row.addWidget(self.next_button)
-        main_row.addWidget(self.volume_button)
-        main_row.addWidget(self.volume_slider)
-        for mode, _icon_name in self.playback_order_options:
-            main_row.addWidget(self.playback_order_buttons[mode])
-        main_row.addWidget(self.playback_queue_button)
-        layout.addLayout(main_row)
-
-        progress_row = QHBoxLayout()
+        self.playback_cover = QLabel("♪")
+        self._playback_cover_key = None
+        self.playback_cover.setObjectName("playbackCover")
+        self.playback_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.playback_cover.setFixedSize(44, 44)
         self.elapsed_label = QLabel("00:00")
         self.progress_slider = QSlider(Qt.Orientation.Horizontal)
         self.progress_slider.setObjectName("playbackProgressSlider")
@@ -1421,11 +1534,95 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.progress_slider.sliderPressed.connect(self._begin_seek)
         self.progress_slider.sliderReleased.connect(self._finish_seek)
         self.duration_label = QLabel("00:00")
-        progress_row.addWidget(self.elapsed_label)
-        progress_row.addWidget(self.progress_slider, 1)
-        progress_row.addWidget(self.duration_label)
-        layout.addLayout(progress_row)
+        for label in (self.elapsed_label, self.duration_label):
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        excel = QWidget()
+        self.playback_layout_stack.addWidget(excel)
+        excel_layout = QVBoxLayout(excel)
+        excel_layout.setContentsMargins(0, 0, 0, 0)
+        excel_layout.setSpacing(0)
+        self.excel_playback_divider = QFrame()
+        self.excel_playback_divider.setObjectName("excelPlaybackDivider")
+        self.excel_playback_divider.setFixedHeight(3)
+        excel_layout.addWidget(self.excel_playback_divider)
+        numbered_controls = QHBoxLayout()
+        numbered_controls.setContentsMargins(0, 0, 0, 0)
+        numbered_controls.setSpacing(0)
+        self.excel_playback_row_header = ExcelSheetRowHeader()
+        numbered_controls.addWidget(self.excel_playback_row_header)
+        excel_layout.addLayout(numbered_controls)
+        excel_row = QHBoxLayout()
+        excel_row.setContentsMargins(0, 0, 0, 0)
+        excel_row.setSpacing(0)
+        self.excel_playback_info = ExcelPlaybackCell()
+        self.excel_playback_info.setObjectName("excelPlaybackInfo")
+        self.excel_playback_info.setLayout(QVBoxLayout())
+        self.excel_playback_info.layout().setContentsMargins(5, 0, 5, 0)
+        excel_row.addWidget(self.excel_playback_info)
+        self.excel_transport = ExcelCellPanel((ExcelSheetStack.cell_height,) * 2)
+        excel_row.addWidget(self.excel_transport, 1)
+        excel_row.addStretch()
+        numbered_controls.addLayout(excel_row, 1)
+        self._set_playback_layout(False)
         return bar
+
+    def _set_playback_layout(self, excel):
+        for button in (self.previous_button, self.next_button, self.play_pause_button,
+                       self.volume_button, *self.playback_order_buttons.values(),
+                       self.playback_queue_button):
+            if excel:
+                button.setMinimumSize(0, 0)
+                button.setMaximumSize(16777215, 16777215)
+            else:
+                size = 42 if button is self.play_pause_button else 32
+                button.setFixedSize(size, size)
+            button.setIconSize(QSize(18, 18) if excel else QSize(22, 22))
+        self.volume_slider.setMinimumWidth(0)
+        self.volume_slider.setMaximumWidth(16777215 if excel else 76)
+        self.playback_queue_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonIconOnly if excel else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        if excel:
+            self.excel_playback_info.setFixedWidth(self.sidebar.width())
+            self.excel_playback_info.layout().addWidget(self.playback_info)
+        else:
+            self.excel_transport.set_cells({})
+            self.playback_queue_button.setText("待播列表")
+            self.playback_queue_button.setFixedSize(98, 32)
+            for widget, stretch in (
+                (self.playback_cover, 0), (self.playback_info, 1),
+                (self.previous_button, 0), (self.play_pause_button, 0), (self.next_button, 0),
+                (self.elapsed_label, 0), (self.progress_slider, 2), (self.duration_label, 0),
+                (self.volume_button, 0), (self.volume_slider, 0),
+                *((button, 0) for button in self.playback_order_buttons.values()),
+                (self.playback_queue_button, 0),
+            ):
+                self.playback_row.addWidget(widget, stretch)
+        self.playback_layout_stack.setCurrentIndex(int(excel))
+        self._reserve_playback_status_space()
+
+    def _place_excel_playback_controls(self):
+        repeat_all, repeat_one, shuffle_button = self.playback_order_buttons.values()
+        transport = (
+            (self.previous_button, 0, 1),
+            (self.play_pause_button, 1, 1),
+            (self.next_button, 2, 1),
+            (self.volume_button, 3, 1),
+            (self.volume_slider, 4, 2),
+            (repeat_all, 6, 1),
+            (repeat_one, 7, 1),
+            (shuffle_button, 8, 1),
+            (self.playback_queue_button, 9, 3),
+        )
+        cells = {widget: (1, column, 1, span) for widget, column, span in transport}
+        cells.update({
+            self.elapsed_label: (0, 0, 1, 1),
+            self.progress_slider: (0, 1, 1, 10),
+            self.duration_label: (0, 11, 1, 1),
+        })
+        self.excel_transport.set_cells(cells)
+        for widget in cells:
+            widget.show()
 
     def play_library_track(self, item: QListWidgetItem):
         self._request_play_track(
@@ -1440,6 +1637,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         record_history: bool = False,
         queue_tail: list[tuple[str, int, bool]] | None = None,
         from_library_view: bool = False,
+        result_tracks: tuple[Track, ...] | None = None,
     ):
         if not track:
             return
@@ -1453,7 +1651,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 return
             track = library_track
         if already_loading:
-            source_changed = self._update_playback_source(from_library_view, from_search=record_history)
+            source_changed = self._update_playback_source(
+                from_library_view, from_search=record_history, result_tracks=result_tracks,
+            )
             self._record_current_play_in_history = record_history
             if source_changed:
                 self._load_playback_playlist()
@@ -1470,7 +1670,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self._next_audio_prefetch.cancel()
             self._next_audio_prefetch = None
         self.stop_playback(update_status=False)
-        self._update_playback_source(from_library_view, from_search=record_history)
+        self._update_playback_source(
+            from_library_view, from_search=record_history, result_tracks=result_tracks,
+        )
         self.pending_play_id = track.playback_id
         self._load_playback_playlist()
         if require_library:
@@ -1482,9 +1684,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._record_current_play_in_history = record_history
         self._history_recorded_play_id = None
         self._update_track_navigation()
-        self.playback_title.setText(track.title)
-        self.playback_details.setText("正在获取 B 站音轨")
-        self._set_playback_status("正在解析…")
+        self._set_playback_track_info(track)
+        self._set_playback_status(_PlaybackStatus.RESOLVING)
         if cached_audio is not None:
             stream, data = cached_audio
             self._audio_resolved(track, stream, cached_data=data)
@@ -1499,26 +1700,38 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         )
         self._start_worker(worker)
 
-    def _update_playback_source(self, from_library_view: bool, *, from_search: bool) -> bool:
-        previous = (self._playback_uses_library_scope, self._playback_library_scope)
-        if from_library_view:
-            self._playback_uses_library_scope = True
-            self._playback_library_scope = self._library_view_scope()
-        elif from_search:
-            self._playback_uses_library_scope = False
-            self._playback_library_scope = None
-        changed = previous != (self._playback_uses_library_scope, self._playback_library_scope)
+    def _update_playback_source(
+        self, from_library_view: bool, *, from_search: bool, result_tracks: tuple[Track, ...] | None,
+    ) -> bool:
+        if not from_library_view and not from_search:
+            return False
+        library_scope = self._library_view_scope() if from_library_view else None
+        changed = (
+            self._playback_uses_library_scope != from_library_view
+            or self._playback_library_scope != library_scope
+            or self._playback_result_tracks != result_tracks
+        )
+        self._playback_uses_library_scope = from_library_view
+        self._playback_library_scope = library_scope
+        self._playback_result_tracks = result_tracks
+        self._pending_result_playback_item = None
         if changed:
             self._shuffle_remaining.clear()
+            self._shuffle_playlist_ids.clear()
         return changed
 
+    def _playback_follows_library_view(self) -> bool:
+        return self._playback_result_tracks is None and not self._playback_uses_library_scope
+
     def _load_playback_playlist(self):
-        if self._playback_uses_library_scope:
+        if self._playback_result_tracks is not None:
+            self.playlist = list(self._playback_result_tracks)
+        elif self._playback_uses_library_scope:
             self.playlist = self._list_library_tracks(self._playback_library_scope)
         else:
             self.playlist = self._list_current_library_tracks(self.library_filter.text())
 
-    def _start_worker(self, worker: Worker):
+    def _start_worker(self, worker: Worker, *, independent_cover: bool = False):
         self._workers.add(worker)
         worker.signals.finished.connect(
             self._worker_finished, Qt.ConnectionType.QueuedConnection
@@ -1526,13 +1739,14 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         pool = self.pool
         if worker.function is search_videos:
             pool = self.search_pool
-        elif worker.function is fetch_cover:
+        elif worker.function in (fetch_cover, self._fetch_library_cover):
             pool = self.cover_pool
-            worker.result_epoch = self._result_epoch
+            if worker.function is fetch_cover and not independent_cover:
+                worker.result_epoch = self._result_epoch
         elif worker.function is fetch_video_pages:
             pool = self.metadata_pool
         worker.task_pool = pool
-        pool.start(worker)
+        pool.start(worker, 1 if worker.function == self._fetch_library_cover else 0)
 
     def _worker_finished(self, worker: Worker):
         self._workers.discard(worker)
@@ -1570,8 +1784,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         ):
             track = replace(track, title=self.current_track.title)
         self.playback_title.setText(track.title)
-        self.playback_details.setText(f"Qt Multimedia · {stream.description}")
-        self._set_playback_status("正在从网络接收音频…")
+        self._set_playback_status(_PlaybackStatus.LOADING)
         self.play_pause_button.setEnabled(False)
         preloaded = self._preloaded_audio
         if (cached_data is not None and preloaded is not None
@@ -1627,13 +1840,10 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _on_audio_download_progress(self, bvid: str, received: int, total: int):
         if self.pending_play_id != bvid:
             return
-        received_mb = received / (1024 * 1024)
+        amount = f"{received / (1024 * 1024):.1f}"
         if total:
-            self._set_playback_status(
-                f"正在接收音频至内存… {received_mb:.1f}/{total / (1024 * 1024):.1f} MB"
-            )
-        else:
-            self._set_playback_status(f"正在接收音频至内存… {received_mb:.1f} MB")
+            amount += f"/{total / (1024 * 1024):.1f}"
+        self._set_playback_status(_PlaybackStatus.LOADING, detail=f"已接收 {amount} MB")
 
     def _on_audio_device_ready(
         self, track: Track, stream: AudioStream, buffer: StreamingAudioDevice | RangeAudioDevice
@@ -1660,7 +1870,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self._on_duration_changed(self.media_player.duration())
         else:
             self.media_player.setSourceDevice(buffer, source_hint)
-        self._set_playback_status("正在解码并播放…")
+        self._set_playback_status(_PlaybackStatus.DECODING)
         self._set_play_pause_action("pause")
         self._update_track_navigation()
         self._playback_start_timer.start()
@@ -1703,10 +1913,10 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self.media_player.setPosition(position)
             if resume_playback:
                 self.media_player.play()
-                self._set_playback_status("正在播放")
+                self._set_playback_status(_PlaybackStatus.PLAYING)
                 self._set_play_pause_action("pause")
             else:
-                self._set_playback_status("已暂停")
+                self._set_playback_status(_PlaybackStatus.PAUSED)
                 self._set_play_pause_action("play")
             logging.getLogger("echoplay.playback").info(
                 "Applied deferred seek at %d ms after audio download: track=%s resume=%s",
@@ -1759,7 +1969,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._preloaded_audio = (job.track.playback_id, buffer, player)
 
     def _schedule_next_audio_prefetch(self):
-        if (self._selected_playback_order() != "列表循环" or len(self.playlist) < 2
+        if (self._effective_playback_order() != "列表循环" or len(self.playlist) < 2
                 or self._current_playlist_index() < 0):
             return
         upcoming = self._upcoming_tracks()
@@ -1799,12 +2009,53 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 details += f"\n{error}"
             self._playback_failed(f"音频已接收，但无法开始播放{details}")
 
-    def _set_playback_status(self, text: str):
-        self.playback_status.setText(
-            QFontMetrics(self.playback_status.font()).elidedText(
-                text, Qt.TextElideMode.ElideRight, self.playback_status.width()
-            )
-        )
+    def _set_playback_track_info(self, track: Track):
+        self.playback_title.setText(track.title)
+        artist = track.display_artist or "未知歌手"
+        self.playback_artist.setText(artist)
+        self.playback_artist.setToolTip(artist)
+
+    def _longest_playback_status_width(self) -> int:
+        self.playback_status.ensurePolished()
+        metrics = self.playback_status.fontMetrics()
+        captions = (f"{quality} · {status.value}" for quality in STREAM_QUALITIES for status in _PlaybackStatus)
+        return max(metrics.horizontalAdvance(caption) for caption in captions)
+
+    def _size_initial_window_for_playback_status(self):
+        width = self.minimumWidth()
+        if self.skin == "default":
+            row = self.playback_row
+            previous_geometry = row.geometry()
+            row_minimum = row.minimumSize()
+            required_width = self._longest_playback_status_width()
+            stretch = row.stretch(row.indexOf(self.playback_info)) + row.stretch(row.indexOf(self.progress_slider))
+            upper = max(width, row_minimum.width()) + required_width * stretch
+            # Ask the actual layout how much room the label gets after spacing and rounding.
+            while width < upper:
+                candidate = (width + upper) // 2
+                row.setGeometry(QRect(0, 0, candidate, row_minimum.height()))
+                if self.playback_info.width() >= required_width:
+                    upper = candidate
+                else:
+                    width = candidate + 1
+            row.setGeometry(previous_geometry)
+            self._playback_status_startup_width = width
+        self.resize(width, 700)
+        self._reserve_playback_status_space()
+
+    def _reserve_playback_status_space(self):
+        width = 0 if self.skin == "excel" else _PLAYBACK_INFO_MIN_WIDTH
+        startup_width = getattr(self, "_playback_status_startup_width", None)
+        if self.skin == "default" and startup_width is not None and self.width() >= startup_width:
+            width = max(width, self._longest_playback_status_width())
+        self.playback_info.setMinimumWidth(width)
+
+    def _set_playback_status(self, status: _PlaybackStatus, *, detail: str = ""):
+        self._current_playback_status = status
+        self._playback_status_detail = detail
+        caption = f"{self.stream_quality} · {status.value}"
+        self.playback_status.setText(caption)
+        self.playback_status.setToolTip(f"{caption}\n{detail}" if detail else caption)
 
     def _notify_library_change(self, message: str):
         self.library_notification.setText(message)
@@ -1818,12 +2069,15 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if not hasattr(self, "library_notification"):
             return
         x = (self.width() - self.library_notification.width()) // 2
-        self.library_notification.move(max(12, x), 18)
+        top = self.window_title_bar.height() + 8 if self.window_title_bar is not None else 18
+        self.library_notification.move(max(12, x), top)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "_playback_status_startup_width"):
+            self._reserve_playback_status_space()
         self._position_library_notification()
-        self._sync_search_sheet_scroll()
+        self._queue_excel_grid_sync()
         if self.skin == "excel":
             self._update_excel_ribbon_display_size()
 
@@ -1832,7 +2086,33 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         # Window state and client geometry can disagree during restoration.
         # Always use the screen reference so resize events cannot shrink the image.
         width = self.screen().availableGeometry().width()
-        self.excel_ribbon.set_display_width(width - margins.left() - margins.right())
+        self.excel_ribbon.set_display_width(width - margins.left() - margins.right(), self.devicePixelRatioF())
+        self._position_excel_caption()
+
+    def _configure_excel_caption(self, excel):
+        title_bar = self.window_title_bar
+        if title_bar is None:
+            return
+        embedded = title_bar.parentWidget() is self.excel_ribbon
+        if excel == embedded:
+            return
+        if excel:
+            self.excel_ribbon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            title_bar.setParent(self.excel_ribbon)
+            self._position_excel_caption()
+        else:
+            title_bar.set_ribbon_controls()
+            self._window_layout.insertWidget(0, title_bar)
+            self.excel_ribbon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        title_bar.show()
+        frame = getattr(self, "_windows_frame", None)
+        if frame is not None:
+            frame.set_excel_borderless(excel)
+
+    def _position_excel_caption(self):
+        title_bar = self.window_title_bar
+        if title_bar is not None and title_bar.parentWidget() is self.excel_ribbon:
+            title_bar.set_ribbon_controls(self.excel_ribbon)
 
     def _retire_audio_buffer(self):
         buffer = self.audio_buffer
@@ -1876,9 +2156,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._update_track_navigation()
         self._update_library_playing_indicator()
         if update_status:
+            self._pending_result_playback_item = None
             self.playback_title.setText("尚未播放")
-            self.playback_details.setText("选择曲库中的视频开始播放")
-            self._set_playback_status("已停止")
+            self.playback_artist.setText("—")
+            self.playback_artist.setToolTip("")
+            self._set_playback_status(_PlaybackStatus.STOPPED)
 
     def toggle_play_pause(self):
         if self._pending_seek_position is not None:
@@ -1887,9 +2169,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 "pause" if self._resume_after_download else "play"
             )
             self._set_playback_status(
-                "正在缓冲跳转位置…"
+                _PlaybackStatus.SEEKING
                 if self._resume_after_download
-                else "正在缓冲跳转位置（暂停）…"
+                else _PlaybackStatus.SEEK_PAUSED
             )
             return
         state = self.media_player.playbackState()
@@ -1970,11 +2252,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                     logging.getLogger("echoplay.playback").exception("Could not save playback history")
             self._playback_start_timer.stop()
             self._set_play_pause_action("pause")
-            self._set_playback_status("正在播放")
+            self._set_playback_status(_PlaybackStatus.PLAYING)
             self.play_pause_button.setEnabled(True)
         elif state == QMediaPlayer.PlaybackState.PausedState:
             self._set_play_pause_action("play")
-            self._set_playback_status("已暂停")
+            self._set_playback_status(_PlaybackStatus.PAUSED)
             self.play_pause_button.setEnabled(True)
         else:
             self._set_play_pause_action("play")
@@ -2000,6 +2282,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         highlighted = f"background-color: {accent};"
 
         self.library_items.set_active_track(active_id)
+        self._update_playback_cover()
+        self._schedule_library_covers()
 
         for item_id, indicator in self.search_result_play_indicators.items():
             item = self.search_result_row_items.get(item_id)
@@ -2026,23 +2310,23 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self.media_player.playbackState().name, self.media_player.errorString(),
         )
         if status == QMediaPlayer.MediaStatus.LoadingMedia:
-            self._set_playback_status("正在识别并解码音频…")
+            self._set_playback_status(_PlaybackStatus.DECODING)
         if status == QMediaPlayer.MediaStatus.LoadedMedia:
             if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                self._set_playback_status("正在播放")
+                self._set_playback_status(_PlaybackStatus.PLAYING)
             else:
-                self._set_playback_status("音频已就绪")
+                self._set_playback_status(_PlaybackStatus.AUDIO_READY)
         elif status == QMediaPlayer.MediaStatus.BufferingMedia:
-            self._set_playback_status("正在缓冲…")
+            self._set_playback_status(_PlaybackStatus.BUFFERING)
         elif status == QMediaPlayer.MediaStatus.BufferedMedia:
             if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                self._set_playback_status("正在播放")
+                self._set_playback_status(_PlaybackStatus.PLAYING)
             elif self.media_player.playbackState() == QMediaPlayer.PlaybackState.PausedState:
-                self._set_playback_status("已暂停")
+                self._set_playback_status(_PlaybackStatus.PAUSED)
             else:
-                self._set_playback_status("音频已就绪")
+                self._set_playback_status(_PlaybackStatus.AUDIO_READY)
         elif status == QMediaPlayer.MediaStatus.StalledMedia:
-            self._set_playback_status("网络音频暂时停滞，正在等待数据…")
+            self._set_playback_status(_PlaybackStatus.WAITING_FOR_DATA)
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
             self._playback_failed(
                 self.media_player.errorString() or "Qt Multimedia 无法识别该音频格式。"
@@ -2066,9 +2350,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                         buffer.total_received,
                     )
                 self._set_playback_status(
-                    "正在缓冲跳转位置…"
+                    _PlaybackStatus.SEEKING
                     if self._resume_after_download
-                    else "正在缓冲跳转位置（暂停）…"
+                    else _PlaybackStatus.SEEK_PAUSED
                 )
                 return
             if self.audio_buffer is not None:
@@ -2087,7 +2371,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _on_media_buffer_progress(self, progress: float):
         if self.active_play_id is not None and \
                 self.media_player.mediaStatus() == QMediaPlayer.MediaStatus.BufferingMedia:
-            self._set_playback_status(f"正在缓冲音频… {progress:.0%}")
+            self._set_playback_status(_PlaybackStatus.BUFFERING, detail=f"缓冲进度 {progress:.0%}")
 
     def _on_media_error(self, _error, error_string: str):
         if self.active_play_id is not None or self.pending_play_id is not None:
@@ -2109,7 +2393,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             tracks_by_id = {track.playlist_id: track for track in self.playlist}
             return [tracks_by_id[track_id] for track_id in self._playback_queue_tail
                     if track_id in tracks_by_id]
-        mode = self._selected_playback_order()
+        mode = self._effective_playback_order()
         if mode == "单曲循环":
             return [self.current_track] if self.current_track is not None else []
         if mode == "随机播放":
@@ -2119,28 +2403,44 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
     def _shuffled_upcoming_tracks(self) -> list[Track]:
         tracks_by_id = {track.playlist_id: track for track in self.playlist}
-        if tracks_by_id.keys() != self._shuffle_playlist_ids:
+        first_round = tracks_by_id.keys() != self._shuffle_playlist_ids
+        if first_round:
             self._shuffle_playlist_ids = set(tracks_by_id)
             self._shuffle_remaining.clear()
         current_id = getattr(self.current_track, "playlist_id", None)
-        if current_id in self._shuffle_remaining:
+        from_results = self._playback_result_tracks is not None
+        if not from_results and current_id in self._shuffle_remaining:
             self._shuffle_remaining.remove(current_id)
         if not self._shuffle_remaining:
-            self._shuffle_remaining = [track_id for track_id in tracks_by_id if track_id != current_id]
-            shuffle(self._shuffle_remaining)
+            candidates = list(tracks_by_id)
+            if (first_round or not from_results) and current_id in tracks_by_id:
+                candidates.remove(current_id)
+            shuffle(candidates)
+            if len(candidates) > 1 and candidates[0] == current_id:
+                candidates[0], candidates[1] = candidates[1], candidates[0]
+            self._shuffle_remaining = candidates
         return [tracks_by_id[track_id] for track_id in self._shuffle_remaining]
+
+    def _set_playback_queue_contents(self):
+        tracks = self._upcoming_tracks()
+        titles = None
+        if self._playback_result_tracks is not None:
+            if len(self._playback_result_tracks) > 1:
+                titles = [track.part_title or f"P{track.page_number}" for track in tracks]
+            else:
+                titles = [track.title for track in tracks]
+        self.playback_queue_popup.set_queue(self._effective_playback_order(), tracks, titles=titles)
 
     def _refresh_playback_queue_popup(self):
         if self.playback_queue_popup.isVisible():
-            self.playback_queue_popup.set_queue(self._selected_playback_order(), self._upcoming_tracks())
+            self._set_playback_queue_contents()
 
     def _toggle_playback_queue(self):
         popup = self.playback_queue_popup
         if popup.isVisible():
             popup.hide()
             return
-        popup.set_queue(self._selected_playback_order(), self._upcoming_tracks())
-        popup.move_above_button()
+        self._set_playback_queue_contents()
         popup.tracks.setCurrentRow(-1)
         popup.show()
         popup.raise_()
@@ -2150,10 +2450,12 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         listing = self.playback_queue_popup.tracks
         following_ids = [listing.item(index).data(Qt.ItemDataRole.UserRole).playlist_id
                          for index in range(listing.row(item) + 1, listing.count())]
+        single_loop = self._effective_playback_order() == "单曲循环"
+        from_results = self._playback_result_tracks is not None
         self._request_play_track(
             item.data(Qt.ItemDataRole.UserRole),
-            require_library=self._selected_playback_order() != "单曲循环",
-            queue_tail=following_ids,
+            require_library=not (from_results or single_loop),
+            queue_tail=None if from_results and single_loop else following_ids,
         )
         listing.scrollToTop()
 
@@ -2163,7 +2465,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self._shuffle_remaining.clear()
 
     def _next_playlist_track(self, direction: int = 1, *, automatic: bool = False):
-        playback_order = self._selected_playback_order()
+        if (automatic and self._pending_result_playback_item is not None
+                and self._selected_playback_order() != "单曲循环"):
+            self._set_playback_status(_PlaybackStatus.LOADING_PARTS)
+            return
+        playback_order = self._effective_playback_order()
         if automatic and playback_order == "单曲循环":
             self._request_play_track(self.current_track, queue_tail=self._playback_queue_tail)
             return
@@ -2177,31 +2483,19 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             if upcoming:
                 tail = ([track.playlist_id for track in upcoming[1:]]
                         if self._playback_queue_tail is not None else None)
-                self._request_play_track(upcoming[0], require_library=True, queue_tail=tail)
+                self._play_track(upcoming[0], queue_tail=tail)
                 return
             if automatic:
-                self._set_playback_status("播放已结束")
+                self._set_playback_status(_PlaybackStatus.ENDED)
                 self.play_pause_button.setEnabled(False)
                 return
         index = self._current_playlist_index() + direction
         self._play_track(self.playlist[-1 if index < 0 else index % len(self.playlist)])
 
-    def _play_track(self, track: Track | None):
-        self._request_play_track(track, require_library=True)
-
-    def _navigate_to_current_track_in_library(self):
-        track = self.current_track
-        if track is None or not self.store.contains(track):
-            return
-        if self.library_filter.text():
-            self.library_filter.clear()
-            self.refresh_library(contents_changed=False)
-        target = self.library_row_items.get(track.playlist_id)
-        if target is None:
-            return
-        self.library_nav_button.setChecked(True)
-        self.page_stack.setCurrentWidget(self.library_tab)
-        self.library_items.scrollToItem(target, QAbstractItemView.ScrollHint.PositionAtCenter)
+    def _play_track(self, track: Track | None, *, queue_tail: list[tuple[str, int, bool]] | None = None):
+        self._request_play_track(
+            track, require_library=self._playback_result_tracks is None, queue_tail=queue_tail,
+        )
 
     def play_previous(self):
         self._next_playlist_track(-1)
@@ -2226,7 +2520,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             "Playback failed for track=%s: %s",
             getattr(self.current_track, "bvid", None), message,
         )
-        self._set_playback_status(f"播放失败：{message}")
+        self._set_playback_status(_PlaybackStatus.FAILED, detail=message)
         QMessageBox.warning(self, "播放失败", message)
     def _update_account_status(self):
         self._sync_stream_quality_access()
@@ -2387,16 +2681,35 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.account_nickname = None
         self.account_is_vip = False
         self._account_avatar_ready = False
+        self._pending_result_playback_item = None
         self.stop_playback(update_status=False)
         self._update_account_status()
 
+    def _toggle_window_minimized(self):
+        if self.isMinimized():
+            activate_window(self)
+        else:
+            self.showMinimized()
+
     def closeEvent(self, event):
+        self._release_global_shortcuts()
+        QGuiApplication.instance().removeEventFilter(self.dialog_control_outlines)
+        if self.isVisible():
+            self.settings.setValue("window/geometry", self.saveGeometry())
+            self.settings.sync()
         self._library_add_request = None
+        self._pending_result_playback_item = None
         self.search_generation += 1
         self._taskbar_icon_refresh_timer.stop()
         self._library_filter_timer.stop()
+        self._search_page_prefetch_timer.stop()
+        self._search_verification_retry_timer.stop()
+        self.search_history_popup.hide()
+        self.playback_queue_popup.hide()
         self._clear_preloaded_audio()
         self.stop_playback(update_status=False)
+        self._library_cover_timer.stop()
+        self.excel_grid_timer.stop()
         if self._taskbar_icon_handle:
             _set_taskbar_large_icon(int(self.winId()), 0)
             self._destroy_windows_icon(self._taskbar_icon_handle)
@@ -2428,15 +2741,36 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
     def show_playback_history(self):
         self.search_history_popup.hide()
-        self.search_generation += 1
-        self.search_keyword = None
-        self.search_has_more = False
-        self._clear_search_results()
-        tracks = self.store.list_playback_history()
-        self._append_search_marker("— 历史记录 —")
-        self._append_search_results(tracks, 0)
-        self.search_status.setText(
-            f"最近播放的 {len(tracks)} 条记录（最多 50 条）" if tracks else "暂无播放历史，播放后会自动记录。")
+        self.page_stack.setCurrentWidget(self.history_tab)
+        tracks = tuple(self.store.list_playback_history())
+        if tracks != self._displayed_history:
+            self._history_result_epoch += 1
+            self._history_cover_requests.clear()
+            self.history_cover_labels.clear()
+            self._clear_result_rows(self.history_results)
+            self._append_search_results(tracks, 0, history=True)
+            self._displayed_history = tracks
+        self._filter_playback_history()
+
+    def _filter_playback_history(self):
+        query = self.history_search_input.text().strip().casefold()
+        listing = self.history_results
+        count = 0
+        for index in range(listing.count()):
+            item = listing.item(index)
+            track = item.data(Qt.ItemDataRole.UserRole)
+            matches = not query or self._track_matches_query(track, query)
+            item.setHidden(not matches)
+            count += matches
+        if query:
+            status = f"找到 {count} 条浏览记录" if count else "没有匹配的浏览记录。"
+        elif count:
+            status = f"最近播放的 {count} 条记录（最多 {PLAYBACK_HISTORY_LIMIT} 条）"
+        else:
+            status = "暂无浏览记录。播放发现中的结果后会自动记录。"
+        self.history_status.setText(status)
+        if self.page_stack.currentWidget() is self.history_tab:
+            self._search_page_prefetch_timer.start()
 
     @property
     def search_loading(self) -> bool:
@@ -2460,9 +2794,19 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if not keyword:
             self.search_status.setText("请先输入关键词或 B 站视频链接。")
             return
+        if self._search_manual_retry_page is not None and keyword == self.search_keyword:
+            self._retry_search_page()
+            return
         self.search_generation += 1
         generation = self.search_generation
+        self._search_verification_retry_timer.stop()
+        self._search_manual_retry_page = None
+        self._search_auto_retry_page = None
         self.search_keyword = None
+        self._search_request_keyword = None
+        self._search_result_keyword = None
+        self._remaining_search_keywords.clear()
+        self._search_attempt_error = None
         self.search_has_more = False
         self.next_search_page = 1
         self._clear_search_results()
@@ -2477,46 +2821,76 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.search_history_model.setStringList(self.store.list_search_history())
         self.search_keyword = keyword
         self.search_has_more = True
+        compact = "".join(keyword.split())
+        candidates = list(dict.fromkeys((compact, keyword.upper(), compact.upper())))
+        self._remaining_search_keywords = candidates[1:]
         self.search_status.setText("正在搜索 B 站公开视频…")
-        self._start_keyword_search(keyword, page=1)
+        self._start_keyword_search(candidates[0], page=1)
 
     def _start_keyword_search(self, keyword: str, page: int):
         generation = self.search_generation
+        self._search_request_keyword = keyword
         worker = Worker(search_videos, keyword, page=page)
         worker.signals.succeeded.connect(
-            lambda tracks: self._search_page_succeeded(tracks, page, generation)
+            lambda tracks: self._search_page_succeeded(tracks, page, generation, keyword)
         )
         worker.signals.failed.connect(
             lambda message: self._search_page_failed(message, page, generation)
         )
         self._start_search_request(worker, generation)
 
+    def _retry_search_page(self):
+        self._search_verification_retry_timer.stop()
+        page = self._search_manual_retry_page
+        if page is None or self.search_loading:
+            return
+        keyword = self._search_request_keyword if page == 1 else self._search_result_keyword
+        if keyword is not None:
+            self.search_status.setText(f"正在重试第 {page} 页搜索…")
+            self._start_keyword_search(keyword, page=page)
+
+    def _try_next_search_keyword(self) -> bool:
+        if not self._remaining_search_keywords:
+            return False
+        self.search_status.setText("正在尝试其他关键词写法…")
+        self._start_keyword_search(self._remaining_search_keywords.pop(0), page=1)
+        return True
+
     def _clear_search_results(self):
         self._result_epoch += 1
         # Drop queued covers and metadata for rows that are no longer shown.
         for worker in list(self._workers):
             if hasattr(worker, "result_epoch"):
+                if (self._pending_result_playback_item is not None
+                        and getattr(worker, "result_item", None) is self._pending_result_playback_item):
+                    continue
                 pool = getattr(worker, "task_pool", None)
                 if pool is not None and pool.tryTake(worker):
                     self._workers.discard(worker)
+                    if worker.function is fetch_video_pages:
+                        self._video_page_requests.pop(worker.args[0].bvid, None)
         self._cover_requests.clear()
-        self.search_result_pages_active.clear()
-        self.results.clear()
+        self._clear_result_rows(self.results)
         self.search_status.show()
-        self._sync_search_sheet_scroll()
         self.cover_labels.clear()
-        self.search_result_row_items.clear()
-        self.search_result_play_indicators.clear()
-        self.search_result_collection_badges.clear()
-        self.search_result_containers.clear()
-        self.search_result_page_panels.clear()
-        self.search_result_page_lists.clear()
-        self.search_result_pages.clear()
-        self.search_result_pages_pending.clear()
-        self.search_result_pages_queue.clear()
         self.search_result_bvids.clear()
-        self.search_result_click_timer.stop()
-        self.pending_search_result_click = None
+
+    def _clear_result_rows(self, listing):
+        ids = {id(listing.item(index)) for index in range(listing.count())}
+        if self.pending_search_result_click is not None and id(self.pending_search_result_click) in ids:
+            self.search_result_click_timer.stop()
+            self.pending_search_result_click = None
+        for rows in (
+            self.search_result_row_items, self.search_result_play_indicators,
+            self.search_result_collection_badges, self.search_result_containers,
+            self.search_result_page_panels, self.search_result_page_lists, self.search_result_pages,
+        ):
+            for item_id in ids:
+                rows.pop(item_id, None)
+        self.search_result_pages_pending.difference_update(ids)
+        self.search_result_pages_active.difference_update(ids)
+        self._search_page_prefetch_failures.difference_update(ids)
+        listing.clear()
 
     def _video_url_loaded(self, track: Track, generation: int):
         self._finish_search_request(generation)
@@ -2535,19 +2909,30 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         QMessageBox.warning(self, "网址错误", "网址错误请检查")
 
     def _search_page_succeeded(
-        self, tracks: list[Track], page: int, generation: int
+        self, tracks: list[Track], page: int, generation: int, keyword: str
     ):
         if generation != self.search_generation:
             self._finish_search_request(generation)
             return
-        added_tracks = [
-            track for track in tracks if track.bvid not in self.search_result_bvids
-        ]
+        self._search_manual_retry_page = None
+        if page == 1:
+            if not tracks and self._try_next_search_keyword():
+                return
+            self._remaining_search_keywords.clear()
+            self._search_result_keyword = keyword if tracks else None
+        new_tracks = {}
+        for track in tracks:
+            if track.bvid not in self.search_result_bvids:
+                new_tracks.setdefault(track.bvid, track)
+        added_tracks = list(new_tracks.values())
         try:
             self._append_search_results(added_tracks, page)
-            self.search_result_bvids.update(track.bvid for track in added_tracks)
+            self.search_result_bvids.update(new_tracks)
             self.next_search_page = page + 1
-            self.search_has_more = len(tracks) >= 30 and bool(added_tracks)
+            has_more = getattr(tracks, "has_more", None)
+            self.search_has_more = bool(added_tracks) if has_more is None else has_more
+            if page == 1 and not tracks:
+                self.search_has_more = False
         finally:
             self._finish_search_request(generation)
         logging.getLogger("echoplay.search").info(
@@ -2560,6 +2945,14 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 if not self.search_has_more
                 else f"已找到 {len(added_tracks)} 条结果，滚动到底部加载更多。"
             )
+            if not tracks:
+                if self._search_attempt_error is None:
+                    QMessageBox.information(self, "未找到搜索结果", "没有找到相关视频，请尝试其他关键词。")
+                else:
+                    self.search_status.setText("未获得搜索结果，部分搜索请求失败。")
+                    QMessageBox.warning(
+                        self, "未获得搜索结果", f"部分搜索请求失败：{self._search_attempt_error}"
+                    )
         elif self.search_has_more:
             self.search_status.setText(
                 f"已加载到第 {page} 页，共显示 {len(self.search_result_bvids)} 条；滚动到底部加载更多。"
@@ -2573,34 +2966,95 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if generation != self.search_generation:
             self._finish_search_request(generation)
             return
-        self.search_status.show()
-        self._sync_search_sheet_scroll()
-        self._finish_search_request(generation)
+        verification_required = message == SEARCH_VERIFICATION_MESSAGE
+        pause_search = message in SEARCH_PAUSE_MESSAGES
+        self._search_manual_retry_page = page if pause_search else None
         logging.getLogger("echoplay.search").error(
             "Search page %d failed: %s", page, message
         )
+        if page == 1 and not pause_search:
+            self._search_attempt_error = message
+            if self._try_next_search_keyword():
+                return
+        self.search_status.show()
+        self._finish_search_request(generation)
         if page == 1:
             self.search_has_more = False
+        if verification_required and page == 1:
+            self.search_status.setText(
+                'B 站要求验证。<a href="bilibili-search">前往 B 站搜索</a>，或稍后点击「查找」重试。'
+            )
+            self._show_search_verification_dialog()
+        elif verification_required:
+            if self._search_auto_retry_page != page and self._search_result_keyword is not None:
+                self._search_auto_retry_page = page
+                self.search_status.setText(f"第 {page} 页需要验证，稍后自动重试一次。")
+                self._search_verification_retry_timer.start()
+            else:
+                self.search_status.setText(
+                    f'第 {page} 页需要验证。<a href="bilibili-search">前往 B 站搜索</a>，'
+                    '或<a href="retry-search-page">重试本页</a>。'
+                )
+        elif page == 1:
             self.search_status.setText(f"搜索失败：{message}")
             QMessageBox.warning(self, "搜索失败", message)
+        elif pause_search:
+            self.search_status.setText(f"第 {page} 页已暂停加载。{message}")
         else:
             self.search_status.setText(
                 f"第 {page} 页加载失败，滚动到底部可重试：{message}"
             )
 
+    def _show_search_verification_dialog(self):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("B 站要求验证")
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setText(
+            "B 站要求验证此次搜索。可前往 B 站网页继续搜索，再将找到的视频播放页链接粘贴回发现页。"
+        )
+        open_button = OutlinedPushButton("前往 B 站搜索")
+        dialog.addButton(open_button, QMessageBox.ButtonRole.ActionRole)
+        open_button.clicked.connect(self._open_bilibili_search)
+        close_button = OutlinedPushButton("关闭")
+        dialog.addButton(close_button, QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(close_button)
+        dialog.setEscapeButton(close_button)
+        dialog.exec()
+
+    def _activate_search_status_link(self, link: str):
+        if link == "bilibili-search":
+            self._open_bilibili_search()
+        elif link == "retry-search-page":
+            self._retry_search_page()
+
+    def _open_bilibili_search(self):
+        page = self._search_manual_retry_page
+        if page is None:
+            return
+        keyword = self.search_keyword if page == 1 else self._search_result_keyword
+        if keyword is None:
+            return
+        query = urlencode({"keyword": keyword})
+        if not QDesktopServices.openUrl(QUrl(f"{SEARCH_PAGE_URL}?{query}")):
+            self.search_status.setText('未能打开浏览器。<a href="bilibili-search">重新打开 B 站搜索</a>。')
+
     def _maybe_load_next_search_page(self, value: int):
+        scrollbar = self.results.verticalScrollBar()
+        if scrollbar.maximum() > 0 and value >= scrollbar.maximum():
+            self._load_next_search_page()
+
+    def _load_next_search_page(self):
+        keyword = self._search_result_keyword
         if (
-            self.search_keyword is None
+            keyword is None
             or not self.search_has_more
             or self.search_loading
+            or self._search_manual_retry_page is not None
         ):
-            return
-        scrollbar = self.results.verticalScrollBar()
-        if scrollbar.maximum() == 0 or value < scrollbar.maximum():
             return
         page = self.next_search_page
         self.search_status.setText(f"正在加载第 {page} 页搜索结果…")
-        self._start_keyword_search(self.search_keyword, page)
+        self._start_keyword_search(keyword, page)
 
     def _append_search_marker(self, text: str):
         marker = QListWidgetItem(text)
@@ -2609,10 +3063,20 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         marker.setSizeHint(QSize(0, ExcelSheetStack.cell_height))
         self.results.addItem(marker)
 
-    def _append_search_results(self, tracks: list[Track], page: int):
-        if tracks and page:
+    def _append_search_results(self, tracks, page: int, *, history: bool = False):
+        listing = self.history_results if history else self.results
+        excel_view = self.excel_history_view if history else self.excel_search_view
+        cover_labels = self.history_cover_labels if history else self.cover_labels
+        cover_requests = self._history_cover_requests if history else self._cover_requests
+        epoch = self._history_result_epoch if history else self._result_epoch
+        if tracks and page and not history:
             self._append_search_marker(f"— 第 {page} 页 —")
         saved_ids = self.store.saved_track_ids()
+        cached_covers = {}
+        history_collections = {
+            track.bvid for track in tracks
+            if not track.is_standalone and (track.page_number > 1 or (track.page_count or 0) > 1)
+        } if history else set()
         for track in tracks:
             item = QListWidgetItem()
             item.setSizeHint(
@@ -2624,7 +3088,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 )
             )
             item.setData(Qt.ItemDataRole.UserRole, track)
-            self.results.addItem(item)
+            listing.addItem(item)
 
             container = SearchResultContainer()
             container.setObjectName("searchResultContainer")
@@ -2644,7 +3108,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             cover.setFixedSize(104, 58)
             cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
             cover.setObjectName("coverPlaceholder")
-            self.cover_labels.setdefault(track.bvid, []).append(cover)
+            cover_labels.setdefault(track.bvid, []).append(cover)
             info_layout = QVBoxLayout()
             title_row = QHBoxLayout()
             title = QLabel(track.title)
@@ -2652,6 +3116,15 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             title.setWordWrap(True)
             title.setStyleSheet("font-weight: 600;")
             collection_badge = self._make_collection_badge(row)
+            pages = self._cached_video_pages(track.bvid)
+            if pages is not None and not track.is_standalone:
+                self.search_result_pages[id(item)] = pages
+            has_collection = not track.is_standalone and (
+                len(pages) > 1 if pages is not None else track.bvid in history_collections
+                or track.bvid in self.library_collection_bvids
+                or (track.page_count or 0) > 1
+            )
+            collection_badge.setProperty("hasPages", has_collection)
             self.search_result_collection_badges[id(item)] = collection_badge
             title_row.addWidget(title, 1)
             title_row.addWidget(
@@ -2663,8 +3136,12 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             metadata.setObjectName("mutedText")
             info_layout.addWidget(metadata)
             add_button = AddToLibraryButton("+")
-            add_button.set_in_library(track.track_id in saved_ids)
-            add_button.clicked.connect(lambda checked=False, item=track: self.add_to_library(item))
+            add_button.installEventFilter(self.button_pointer_state)
+            add_button.set_in_library(self._result_is_saved(track, saved_ids, history, has_collection))
+            if history:
+                add_button.clicked.connect(lambda checked=False, item=track: self.add_to_library(item, from_history=True))
+            else:
+                add_button.clicked.connect(lambda checked=False, item=track: self.add_to_library(item))
             row_layout.addWidget(indicator)
             row_layout.addWidget(cover)
             row_layout.addLayout(info_layout, 1)
@@ -2675,7 +3152,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             page_panel.setVisible(False)
             page_layout = QVBoxLayout(page_panel)
             page_layout.setContentsMargins(144, 0, 8, 8)
-            page_list = SmoothScrollListWidget()
+            page_list = ExcelDetailListWidget()
             page_list.setObjectName("searchResultPages")
             page_list.verticalScrollBar().valueChanged.connect(
                 lambda _value, panel=page_panel: panel.update()
@@ -2693,11 +3170,13 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 lambda position, page_list=page_list:
                     self.show_search_page_context_menu(page_list, position)
             )
-            page_list.itemDoubleClicked.connect(self._play_search_page)
+            page_list.itemDoubleClicked.connect(
+                lambda page_item, result_item=item: self._play_search_page(page_item, result_item)
+            )
             page_layout.addWidget(page_list)
             container_layout.addWidget(row)
             container_layout.addWidget(page_panel)
-            row.bind_controls(self.excel_search_view, cover, title, metadata,
+            row.bind_controls(excel_view, cover, title, metadata,
                               collection_badge, indicator, add_button, page_panel)
             row.set_excel(self.skin == "excel")
             container.set_excel(self.skin == "excel", self._theme_colors()["border"])
@@ -2709,26 +3188,28 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             for child in row.findChildren(QWidget):
                 child.installEventFilter(self)
                 child.setMouseTracking(True)
-            self.results.setItemWidget(item, container)
+            listing.setItemWidget(item, container)
             self._update_search_result_item_size(item)
 
             if track.cover_url:
                 image_data = cached_cover(track.cover_url)
                 if image_data is not None:
-                    self._cover_loaded((track.bvid, image_data))
-                elif track.bvid not in self._cover_requests:
-                    self._cover_requests.add(track.bvid)
+                    cached_covers[track.bvid] = image_data
+                elif track.bvid not in cover_requests:
+                    cover_requests.add(track.bvid)
                     worker = Worker(fetch_cover, track)
                     worker.signals.succeeded.connect(
-                        lambda result, epoch=self._result_epoch: self._cover_loaded(result, epoch))
-                    self._start_worker(worker)
+                        lambda result: self._cover_loaded(result, epoch, history=history))
+                    self._start_worker(worker, independent_cover=history)
             else:
                 cover.setText("\u6682\u65e0\u5c01\u9762")
-            self._prefetch_search_result_pages(item)
-        self.search_status.setVisible(self.skin != "excel" or not self.search_result_row_items)
-        self.results.viewport().update()
-        self._sync_search_sheet_scroll()
+        for result in cached_covers.items():
+            self._cover_loaded(result, history=history)
+        if not history:
+            self.search_status.setVisible(self.skin != "excel" or not listing.count())
+        listing.viewport().update()
         self._update_library_playing_indicator()
+        self._search_page_prefetch_timer.start()
 
     @staticmethod
     def _make_collection_badge(parent: QWidget) -> QLabel:
@@ -2738,63 +3219,304 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         badge.setObjectName("collectionBadge")
         return badge
 
-    def _cover_loaded(self, result: tuple[str, bytes], epoch=None):
-        if epoch is not None and epoch != self._result_epoch:
+    def _cover_loaded(self, result: tuple[str, bytes], epoch=None, *, history=False):
+        active_epoch = self._history_result_epoch if history else self._result_epoch
+        if epoch is not None and epoch != active_epoch:
             return
         bvid, image_data = result
-        covers = self.cover_labels.get(bvid, [])
+        cover_labels = self.history_cover_labels if history else self.cover_labels
+        covers = cover_labels.get(bvid, [])
         pixmap = QPixmap()
-        valid = bool(image_data) and pixmap.loadFromData(image_data)
-        for cover in covers:
-            if valid:
-                cover.setText("")
-                cover.source_pixmap = pixmap
-                cover.setPixmap(pixmap.scaled(
-                    cover.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation))
-            else:
+        if not image_data or not pixmap.loadFromData(image_data):
+            for cover in covers:
                 cover.setText("\u5c01\u9762\u52a0\u8f7d\u5931\u8d25")
-
-    def play_search_result(self, item: QListWidgetItem):
-        self._request_play_track(item.data(Qt.ItemDataRole.UserRole), record_history=True)
-
-    def _prefetch_search_result_pages(self, item: QListWidgetItem):
-        item_id = id(item)
-        if (
-            item_id in self.search_result_pages_pending
-            or item_id in self.search_result_pages
-        ):
             return
-        self.search_result_pages_pending.add(item_id)
-        self.search_result_pages_queue.append(item)
-        self._start_next_search_page_prefetch()
 
-    def _start_next_search_page_prefetch(self):
-        while (
-            self.search_result_pages_queue
-            and len(self.search_result_pages_active) < 4
-        ):
-            item = self.search_result_pages_queue.pop(0)
-            item_id = id(item)
-            if item_id not in self.search_result_page_panels:
-                self.search_result_pages_pending.discard(item_id)
+        scaled_covers = {}
+        for cover in covers:
+            size = (cover.width(), cover.height())
+            if size not in scaled_covers:
+                scaled_covers[size] = pixmap.scaled(
+                    cover.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation)
+            cover.setText("")
+            cover.source_pixmap = pixmap
+            cover.setPixmap(scaled_covers[size])
+
+    def _schedule_library_covers(self, delay_ms: int = 60):
+        timer = self._library_cover_timer
+        if not timer.isActive() or timer.remainingTime() > delay_ms:
+            timer.start(delay_ms)
+
+    def _load_visible_library_covers(self):
+        if self.skin == "excel" or not self.isVisible():
+            return
+        listing = self.library_items
+        active = self.current_track if self.active_play_id or self.pending_play_id else None
+        tracks = [active] if active is not None else []
+        if listing.isVisible():
+            viewport = listing.viewport()
+            first = listing.indexAt(QPoint(1, 0)).row()
+            for index in range(max(0, first), listing.count()):
+                item = listing.item(index)
+                rect = listing.visualItemRect(item)
+                if rect.top() >= viewport.height():
+                    break
+                if rect.bottom() >= 0:
+                    tracks.append(item.data(Qt.ItemDataRole.UserRole))
+        now = monotonic()
+        next_retry = None
+        for track in tracks:
+            if len(self._library_cover_pending) >= 4:
+                break
+            bvid = track.bvid
+            if (not track.cover_url and not _BVID_PATTERN.fullmatch(bvid)):
                 continue
-            self.search_result_pages_active.add(item_id)
-            worker = Worker(
-                fetch_video_pages, item.data(Qt.ItemDataRole.UserRole)
-            )
-            worker.result_epoch = self._result_epoch
+            if bvid in self._library_cover_pending or listing.cover_pixmap(bvid):
+                continue
+            retry_after = self._library_cover_retry_after.get(bvid, 0)
+            if retry_after > now:
+                next_retry = retry_after if next_retry is None else min(next_retry, retry_after)
+                continue
+            self._library_cover_pending.add(bvid)
+            worker = Worker(self._fetch_library_cover, track)
             worker.signals.succeeded.connect(
-                lambda pages, result_item=item:
-                    self._search_result_pages_prefetched(result_item, pages)
+                lambda image, bvid=bvid: self._finish_library_cover(bvid, image),
+                Qt.ConnectionType.QueuedConnection,
             )
             worker.signals.failed.connect(
-                lambda message, result_item=item:
-                    self._search_result_pages_prefetch_failed(
-                        result_item, message
-                    )
+                lambda _message, bvid=bvid: self._finish_library_cover(bvid, QImage()),
+                Qt.ConnectionType.QueuedConnection,
             )
             self._start_worker(worker)
+        if next_retry is not None:
+            self._schedule_library_covers(max(1, ceil((next_retry - now) * 1000)))
+        self._update_playback_cover()
+
+    def _fetch_library_cover(self, track: Track) -> QImage:
+        image = self._read_library_cover(track)
+        if image.isNull():
+            return image
+        size = ExcelLibraryListWidget.cover_size
+        thumbnail = image.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                 Qt.TransformationMode.SmoothTransformation)
+        return thumbnail.copy((thumbnail.width() - size) // 2, (thumbnail.height() - size) // 2, size, size)
+
+    def _read_library_cover(self, track: Track) -> QImage:
+        url = track.cover_url
+        if url:
+            image = QImage.fromData(fetch_cover(track)[1])
+            if not image.isNull():
+                return image
+
+        stored_track = self.store.get_track(track)
+        if stored_track is not None and stored_track.cover_url and stored_track.cover_url != url:
+            track = stored_track
+            url = track.cover_url
+            image = QImage.fromData(fetch_cover(track)[1])
+            if not image.isNull():
+                return image
+
+        if _BVID_PATTERN.fullmatch(track.bvid):
+            try:
+                video = fetch_video_from_url(f"https://www.bilibili.com/video/{track.bvid}")
+                if video.bvid == track.bvid and video.cover_url:
+                    url = video.cover_url
+            except (BilibiliError, ValueError):
+                pass
+        if not url:
+            return QImage()
+
+        _, data = fetch_cover(replace(track, cover_url=url), refresh=True)
+        image = QImage.fromData(data)
+        if not image.isNull() and url != track.cover_url:
+            try:
+                self.store.update_cover_url(track.bvid, track.cover_url, url)
+            except sqlite3.Error:
+                logging.getLogger("echoplay.library").exception(
+                    "Could not save the updated cover URL for %s", track.bvid
+                )
+        return image
+
+    def _finish_library_cover(self, bvid: str, image: QImage):
+        self._library_cover_pending.discard(bvid)
+        if image.isNull():
+            self._library_cover_retry_after[bvid] = monotonic() + _LIBRARY_COVER_RETRY_SECONDS
+        else:
+            self._library_cover_retry_after.pop(bvid, None)
+            self.library_items.cache_cover(bvid, QPixmap.fromImage(image))
+            if self.library_items.isVisible():
+                self.library_items.viewport().update()
+            if self.current_track is not None and self.current_track.bvid == bvid:
+                self._update_playback_cover()
+        self._schedule_library_covers()
+
+    def _update_playback_cover(self):
+        active = self.current_track if self.active_play_id or self.pending_play_id else None
+        image = self.library_items.cover_pixmap(active.bvid) if active else None
+        if image:
+            ratio = self.playback_cover.devicePixelRatioF()
+            width = round(self.playback_cover.width() * ratio)
+            key = (image.cacheKey(), width, ratio)
+            if key == self._playback_cover_key:
+                return
+            icon = image.scaled(width, width, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation)
+            icon.setDevicePixelRatio(ratio)
+            self.playback_cover.setPixmap(icon)
+            self._playback_cover_key = key
+        elif self._playback_cover_key is not None:
+            self.playback_cover.setText("♪")
+            self._playback_cover_key = None
+
+    def play_search_result(self, item: QListWidgetItem):
+        self._play_search_page(item, item)
+
+    def _play_result_track(self, track: Track, item: QListWidgetItem):
+        pages = self.search_result_pages.get(id(item))
+        tracks = self._result_playlist(track, pages or [])
+        track = next((part for part in tracks if part.page_number == track.page_number), tracks[0])
+        self._request_play_track(track, record_history=True, result_tracks=tracks)
+        if pages is not None or track.is_standalone:
+            return
+        self._pending_result_playback_item = item
+        if id(item) not in self.search_result_pages_pending:
+            self._start_search_page_prefetch(item)
+
+    @staticmethod
+    def _result_playlist(track: Track, pages: list[Track]) -> tuple[Track, ...]:
+        if (len(pages) <= 1 or track.is_standalone
+                or not any(part.page_number == track.page_number for part in pages)):
+            return (track,)
+        return tuple(sorted(pages, key=lambda part: part.page_number))
+
+    def _complete_result_playback_pages(self, item: QListWidgetItem, pages: list[Track]):
+        if self._pending_result_playback_item is not item:
+            return
+        self._pending_result_playback_item = None
+        if self.current_track is None:
+            return
+        tracks = self._result_playlist(self.current_track, pages)
+        if len(tracks) > 1:
+            self._playback_result_tracks = tracks
+            self._playback_queue_tail = None
+            self._load_playback_playlist()
+            current_index = self._current_playlist_index()
+            if current_index >= 0:
+                self.current_track = self.playlist[current_index]
+                self._set_playback_track_info(self.current_track)
+            self._update_track_navigation()
+        if self.active_play_id is not None:
+            if self.media_player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia:
+                self._next_playlist_track(automatic=True)
+            else:
+                self._schedule_next_audio_prefetch()
+
+    def _prefetch_search_result_pages(self):
+        slots = self.metadata_pool.maxThreadCount() - len(self.search_result_pages_active)
+        if self.isMinimized() or self.search_loading or self._search_manual_retry_page is not None or slots <= 0:
+            return
+        page = self.page_stack.currentWidget()
+        if page is self.search_tab:
+            listing = self.results
+        elif page is self.history_tab:
+            listing = self.history_results
+        else:
+            return
+        if not listing.isVisible():
+            return
+        viewport = listing.viewport().rect()
+        first = max(0, listing.indexAt(QPoint(viewport.center().x(), viewport.top())).row())
+        active_videos = {
+            self.search_result_row_items[item_id].data(Qt.ItemDataRole.UserRole).bvid
+            for item_id in self.search_result_pages_active if item_id in self.search_result_row_items
+        }
+        for index in range(first, listing.count()):
+            item = listing.item(index)
+            bounds = listing.visualItemRect(item)
+            if bounds.top() > viewport.bottom():
+                return
+            item_id = id(item)
+            if (not viewport.intersects(bounds) or item_id not in self.search_result_page_panels
+                    or item_id in self.search_result_pages_pending or item_id in self.search_result_pages
+                    or item_id in self._search_page_prefetch_failures):
+                continue
+            track = item.data(Qt.ItemDataRole.UserRole)
+            if track.is_standalone or track.bvid in active_videos:
+                continue
+            self._start_search_page_prefetch(item)
+            active_videos.add(track.bvid)
+            slots -= 1
+            if slots == 0:
+                return
+
+    def _cached_video_pages(self, bvid):
+        pages = self._video_pages_cache.get(bvid)
+        if pages is not None:
+            self._video_pages_cache.move_to_end(bvid)
+        return pages
+
+    def _remember_video_pages(self, pages):
+        if not pages:
+            return
+        bvid = pages[0].bvid
+        if self._cached_video_pages(bvid) is pages:
+            return
+        self._video_pages_cache[bvid] = pages
+        self._video_pages_cache.move_to_end(bvid)
+        if len(self._video_pages_cache) > 128:
+            self._video_pages_cache.popitem(last=False)
+        for item_id, candidate in self.search_result_row_items.items():
+            track = candidate.data(Qt.ItemDataRole.UserRole)
+            if track.bvid != bvid or track.is_standalone:
+                continue
+            self.search_result_pages[item_id] = pages
+            badge = self.search_result_collection_badges[item_id]
+            has_collection = len(pages) > 1
+            badge.setProperty("hasPages", has_collection)
+            badge.setVisible(has_collection)
+            if (has_collection and candidate.listWidget() is self.history_results
+                    and bvid not in self.library_collection_bvids):
+                self.search_result_containers[item_id].findChild(AddToLibraryButton).set_in_library(False)
+            self._complete_result_playback_pages(candidate, pages)
+
+    def _start_search_page_prefetch(self, item: QListWidgetItem):
+        item_id = id(item)
+        self.search_result_pages_pending.add(item_id)
+        self.search_result_pages_active.add(item_id)
+        self._request_video_pages(
+            item.data(Qt.ItemDataRole.UserRole),
+            lambda pages: self._search_result_pages_prefetched(item, pages),
+            lambda message: self._search_result_pages_prefetch_failed(item, message),
+            prefetch_item=item,
+        )
+
+    def _request_video_pages(self, track, loaded, failed, *, prefetch_item=None):
+        bvid = track.bvid
+        search_prefetch = prefetch_item is not None and prefetch_item.listWidget() is self.results
+        pending = self._video_page_requests.get(bvid)
+        if pending is not None:
+            worker, listeners = pending
+            listeners.append((loaded, failed))
+            if not search_prefetch and hasattr(worker, "result_epoch"):
+                del worker.result_epoch
+            return
+
+        worker = Worker(fetch_video_pages, track)
+        listeners = [(loaded, failed)]
+        self._video_page_requests[bvid] = worker, listeners
+        if search_prefetch:
+            worker.result_epoch = self._result_epoch
+            worker.result_item = prefetch_item
+
+        def deliver(value, failed_request=False):
+            self._video_page_requests.pop(bvid, None)
+            for on_loaded, on_failed in listeners:
+                (on_failed if failed_request else on_loaded)(value)
+
+        worker.signals.succeeded.connect(deliver)
+        worker.signals.failed.connect(lambda message: deliver(message, failed_request=True))
+        self._start_worker(worker)
 
     def _search_result_pages_prefetched(
         self, item: QListWidgetItem, pages: list[Track]
@@ -2802,16 +3524,10 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         item_id = id(item)
         self.search_result_pages_active.discard(item_id)
         self.search_result_pages_pending.discard(item_id)
-        if item_id not in self.search_result_page_panels:
-            self._start_next_search_page_prefetch()
-            return
-        self.search_result_pages[item_id] = pages
-        collection_badge = self.search_result_collection_badges.get(item_id)
-        if collection_badge is not None:
-            collection_badge.setProperty("hasPages", len(pages) > 1)
-            collection_badge.setVisible(len(pages) > 1)
+        self._remember_video_pages(pages)
+        self._complete_result_playback_pages(item, pages)
+        self._search_page_prefetch_timer.start()
         self._update_library_playing_indicator()
-        self._start_next_search_page_prefetch()
 
     def _search_result_pages_prefetch_failed(
         self, item: QListWidgetItem, message: str
@@ -2819,16 +3535,17 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         item_id = id(item)
         self.search_result_pages_active.discard(item_id)
         self.search_result_pages_pending.discard(item_id)
+        self._complete_result_playback_pages(item, [])
         if item_id not in self.search_result_page_panels:
-            self._start_next_search_page_prefetch()
             return
+        self._search_page_prefetch_failures.add(item_id)
+        self._search_page_prefetch_timer.start()
         track = item.data(Qt.ItemDataRole.UserRole)
         logging.getLogger("echoplay.search").warning(
             "Could not prefetch pages for search result %s: %s",
             track.bvid,
             message,
         )
-        self._start_next_search_page_prefetch()
 
     def toggle_search_result_pages(self, item: QListWidgetItem):
         item_id = id(item)
@@ -2845,7 +3562,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 return
             page_panel.show()
             self._populate_search_result_pages(item, pages)
-            self._update_search_result_item_size(item)
             return
         if item_id in self.search_result_pages_pending:
             return
@@ -2856,18 +3572,15 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         loading.setFlags(Qt.ItemFlag.NoItemFlags)
         page_list.addItem(loading)
         page_list.setFixedHeight(48)
-        worker = Worker(fetch_video_pages, item.data(Qt.ItemDataRole.UserRole))
-        worker.signals.succeeded.connect(
+        self._request_video_pages(
+            item.data(Qt.ItemDataRole.UserRole),
             lambda pages, result_item=item: self._search_result_pages_loaded(
                 result_item, pages
-            )
-        )
-        worker.signals.failed.connect(
+            ),
             lambda message, result_item=item: self._search_result_pages_failed(
                 result_item, message
-            )
+            ),
         )
-        self._start_worker(worker)
 
     @staticmethod
     def _expanded_collection_height(container):
@@ -2926,13 +3639,10 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _search_result_pages_loaded(self, item: QListWidgetItem, pages: list[Track]):
         item_id = id(item)
         self.search_result_pages_pending.discard(item_id)
+        self._remember_video_pages(pages)
+        self._complete_result_playback_pages(item, pages)
         if item_id not in self.search_result_page_panels:
             return
-        self.search_result_pages[item_id] = pages
-        collection_badge = self.search_result_collection_badges.get(item_id)
-        if collection_badge is not None:
-            collection_badge.setProperty("hasPages", len(pages) > 1)
-            collection_badge.setVisible(len(pages) > 1)
         if len(pages) > 1:
             self.search_result_page_panels[item_id].show()
             self._populate_search_result_pages(item, pages)
@@ -2948,8 +3658,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             page_title = page.part_title or f"P{page.page_number}"
             page_item = QListWidgetItem(page_title)
             page_item.setData(Qt.ItemDataRole.UserRole, page)
-            if self.skin == "excel":
-                page_item.setSizeHint(QSize(0, ExcelSheetStack.cell_height))
             page_list.addItem(page_item)
         self._size_collection_page_list(page_list)
         self._update_library_playing_indicator()
@@ -2969,9 +3677,16 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             min(224, max(28, 28 * count)) if excel
             else min(240, max(48, (row_height + 1) * count + 4))
         )
+        page_list.set_worksheet_scroll(excel)
 
-    def _play_search_page(self, item: QListWidgetItem):
-        self._request_play_track(item.data(Qt.ItemDataRole.UserRole), record_history=True)
+    def _play_search_page(self, item: QListWidgetItem, result_item: QListWidgetItem | None = None):
+        track = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(track, Track):
+            return
+        if result_item is not None and id(result_item) in self.search_result_page_panels:
+            self._play_result_track(track, result_item)
+        else:
+            self._request_play_track(track, record_history=True)
 
     def show_search_page_context_menu(self, page_list: QListWidget, position):
         page_item = page_list.itemAt(position)
@@ -3007,6 +3722,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _search_result_pages_failed(self, item: QListWidgetItem, message: str):
         item_id = id(item)
         self.search_result_pages_pending.discard(item_id)
+        self._complete_result_playback_pages(item, [])
         panel = self.search_result_page_panels.get(item_id)
         if panel is None:
             return
@@ -3025,7 +3741,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             panel.show()
         self._update_search_result_item_size(item)
 
-    def add_to_library(self, track: Track, *, from_url: bool = False):
+    def add_to_library(self, track: Track, *, from_url: bool = False, from_history: bool = False):
         generation = self.search_generation
 
         def report(message: str):
@@ -3037,13 +3753,17 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             report("请先完成当前添加操作。")
             return
         selected_playlist_id = None if self.library_by_artist else self.selected_library_playlist_id
+        cached_pages = self._cached_video_pages(track.bvid)
+        allow_collection = from_history and not track.is_standalone and (
+            len(cached_pages) > 1 if cached_pages is not None else track.page_count != 1
+        )
         try:
             already_saved = self.store.contains(track)
         except sqlite3.Error:
             logging.getLogger("echoplay.library").exception("Could not look up track %s", track.bvid)
             report(f"添加失败：{track.title}")
             return
-        if already_saved:
+        if already_saved and not allow_collection:
             if not from_url and selected_playlist_id is not None:
                 self._add_library_track_to_playlist(selected_playlist_id, track, whole_video=True)
             else:
@@ -3052,28 +3772,73 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
         request = object()
         self._library_add_request = request
+        selection = None
+        reference = track
+
+        def release():
+            if self._library_add_request is request:
+                self._library_add_request = None
 
         def loaded(pages: list[Track]):
             if self._library_add_request is not request:
                 return
             try:
-                tracks = self._prompt_library_names(pages)
+                if selection is None:
+                    tracks = self._prompt_library_names(pages)
+                elif selection.join_collection:
+                    if len(pages) <= 1:
+                        report("该视频没有多个分 P。")
+                        return
+                    tracks = self._name_selected_collection(pages, selection, reference=reference)
+                else:
+                    known_pages = self._cached_video_pages(track.bvid)
+                    if known_pages is not None:
+                        is_part = len(known_pages) > 1
+                    else:
+                        is_part = track.page_number > 1 or (track.page_count or 0) > 1 or (
+                            allow_collection and reference.part_title not in (
+                                track.title, self._aggregate_video_title(track),
+                            )
+                        )
+                    single = replace(reference, is_standalone=True) if is_part else track
+                    tracks = [self._name_single_library_track(single, selection)]
                 if self._library_add_request is request:
                     if tracks:
                         report(self._save_library_tracks(tracks, selected_playlist_id))
                     else:
                         report("已取消添加。")
             finally:
-                if self._library_add_request is request:
-                    self._library_add_request = None
+                release()
 
         def failed(message: str):
             if self._library_add_request is request:
                 self._library_add_request = None
                 report(f"读取分 P 失败：{message}")
 
-        if track.is_standalone or track.page_number != 1:
+        if from_history:
+            video_title = self._aggregate_video_title(track)
+            part_title = track.part_title or track.title.partition(f" - P{track.page_number} ")[2] or track.title
+            reference = replace(track, part_title=part_title)
+            try:
+                selection = self._select_library_names(video_title, part_title, allow_collection=allow_collection)
+            except Exception:
+                release()
+                raise
+            if self._library_add_request is not request:
+                return
+            if selection is None:
+                release()
+                report("已取消添加。")
+                return
+            if not selection.join_collection:
+                loaded([track])
+                return
+        elif track.is_standalone or track.page_number != 1:
             loaded([track])
+            return
+        cached_pages = self._cached_video_pages(track.bvid)
+        if cached_pages is not None:
+            loaded(cached_pages)
             return
         for item_id, pages in self.search_result_pages.items():
             item = self.search_result_row_items.get(item_id)
@@ -3082,10 +3847,13 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 return
 
         report("正在读取分 P 信息…")
-        worker = Worker(fetch_video_pages, track)
-        worker.signals.succeeded.connect(loaded)
-        worker.signals.failed.connect(failed)
-        self._start_worker(worker)
+
+        def pages_loaded(pages):
+            if self._library_add_request is request:
+                self._remember_video_pages(pages)
+                loaded(pages)
+
+        self._request_video_pages(track, pages_loaded, failed)
 
     def _prompt_library_names(self, fetched_pages: list[Track]) -> list[Track]:
         pages = sorted(fetched_pages, key=lambda page: page.page_number)
@@ -3096,6 +3864,14 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             primary_title = first.part_title or f"P{first.page_number}"
         else:
             primary_title = first.title if first.is_standalone else video_title
+        selection = self._select_library_names(video_title, primary_title, is_collection=is_collection)
+        if selection is None:
+            return []
+        if is_collection:
+            return self._name_selected_collection(pages, selection)
+        return [self._name_single_library_track(first, selection)]
+
+    def _select_library_names(self, video_title, primary_title, *, is_collection=False, allow_collection=False):
         video = suggest_library_title(video_title)
         primary = suggest_library_title(primary_title) if primary_title != video_title else video
         suggestions = TitleSuggestions(
@@ -3103,26 +3879,28 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             primary.artist or video.artist,
             library_add_phrases(primary.phrases + video.phrases),
         )
-        dialog = LibraryAddDialog(suggestions, is_collection, self)
+        dialog = LibraryAddDialog(suggestions, is_collection, self, allow_collection=allow_collection)
         try:
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                return []
-            title = dialog.title_input.text().strip()
-            artist = dialog.artist_field.text().strip()
-            if not title:
-                return []
-            if is_collection:
-                return name_collection_tracks(
-                    pages, video.title or video_title, title, artist,
-                    dialog.title_from_suggestion, dialog.artist_input,
-                )
-            if first.is_standalone:
-                return [replace(first, title=title, artist=artist)]
-            return [replace(
-                first, title=title, artist=artist, video_title=title, is_video_title_renamed=True,
-            )]
+            return dialog.selection()
         finally:
             dialog.deleteLater()
+
+    @staticmethod
+    def _name_single_library_track(track, selection):
+        if track.is_standalone:
+            return replace(track, title=selection.title, artist=selection.artist)
+        return replace(track, title=selection.title, artist=selection.artist,
+                       video_title=selection.title, is_video_title_renamed=True)
+
+    @staticmethod
+    def _name_selected_collection(pages, selection, *, reference=None):
+        pages = sorted(pages, key=lambda page: page.page_number)
+        video_title = pages[0].video_title or pages[0].title
+        return name_collection_tracks(
+            pages, suggest_library_title(video_title).title or video_title,
+            selection.title, selection.artist, selection.title_from_suggestion,
+            selection.artist_overridden, reference=reference,
+        )
 
     def _save_library_tracks(self, tracks: list[Track], selected_playlist_id: int | None) -> str:
         first = tracks[0]
@@ -3161,74 +3939,111 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             container = self.search_result_containers.get(item_id)
             button = container.findChild(AddToLibraryButton) if container is not None else None
             if button is not None:
-                button.set_in_library(track.track_id in saved_ids)
+                badge = self.search_result_collection_badges[item_id]
+                button.set_in_library(self._result_is_saved(
+                    track, saved_ids, item.listWidget() is self.history_results, badge.property("hasPages"),
+                ))
+
+    def _result_is_saved(self, track, saved_ids, history, has_collection):
+        return track.track_id in saved_ids and (
+            not history or not has_collection or track.bvid in self.library_collection_bvids
+        )
 
     def refresh_library(self, *, contents_changed: bool = True):
         self._library_filter_timer.stop()
         if contents_changed:
+            self._library_scope_cache.clear()
             self.library_collection_bvids = self.store.list_collection_bvids()
             self._sync_search_library_buttons()
             if self.library_by_artist:
                 self._refresh_library_artists()
 
         query = self.library_filter.text().strip()
+        scope = self._library_view_scope()
         visible_tracks = self._list_current_library_tracks(query)
-        if not self._playback_uses_library_scope:
+        all_scope_tracks, _ = self._library_scope_cache[scope]
+        if self._playback_follows_library_view():
             self.playlist = visible_tracks
-        elif contents_changed:
-            if self._playback_library_scope == self._library_view_scope() and not query:
+        elif self._playback_uses_library_scope and contents_changed:
+            if self._playback_library_scope == scope and not query:
                 self.playlist = visible_tracks
             else:
                 self._load_playback_playlist()
 
-        listing = self.library_items
-        updates_enabled = listing.updatesEnabled()
-        listing.setUpdatesEnabled(False)
-        try:
-            listing.clear()
-            self.library_row_items.clear()
-            for track in visible_tracks:
-                item = QListWidgetItem(track.title)
-                item.setData(Qt.ItemDataRole.UserRole, track)
-                listing.addItem(item)
-                self.library_row_items[track.playlist_id] = item
-        finally:
-            listing.setUpdatesEnabled(updates_enabled)
-        self._update_library_count(None if query else len(visible_tracks))
-        if contents_changed or not self._playback_uses_library_scope:
+        if visible_tracks != self._displayed_library_tracks:
+            listing = self.library_items
+            updates_enabled = listing.updatesEnabled()
+            listing.setUpdatesEnabled(False)
+            try:
+                listing.clear()
+                self.library_row_items.clear()
+                for track in visible_tracks:
+                    item = QListWidgetItem(track.title)
+                    item.setData(Qt.ItemDataRole.UserRole, track)
+                    listing.addItem(item)
+                    self.library_row_items[track.playlist_id] = item
+            finally:
+                listing.setUpdatesEnabled(updates_enabled)
+        self._displayed_library_tracks = visible_tracks
+        self._update_library_count(scope, len(all_scope_tracks))
+        self._schedule_library_covers()
+        if contents_changed or self._playback_follows_library_view():
             self._update_track_navigation()
 
-    def _update_library_count(self, count: int | None):
-        scope = self._library_view_scope()
+    def _update_library_count(self, scope: int | str | None, count: int):
+        selected = self.library_playlist_list.currentItem()
+        self.library_title.setText(selected.text() if selected is not None else "曲库")
         if isinstance(scope, str):
             label = "当前歌手音频数"
-            if count is None:
-                count = self.store.count_artist_tracks(scope)
         else:
             label = "曲库音频总数" if scope is None else "当前歌单音频数"
-            if count is None:
-                count = self.store.count_tracks(scope)
         self.library_status.setText(f"{label}：{count}")
 
     def _list_current_library_tracks(self, query: str = "") -> list[Track]:
         return self._list_library_tracks(self._library_view_scope(), query)
 
     def _list_library_tracks(self, scope: int | str | None, query: str = "") -> list[Track]:
+        cached = self._library_scope_cache.get(scope)
+        if cached is None:
+            cached = self._load_library_scope(scope)
+            self._library_scope_cache[scope] = cached
+            if len(self._library_scope_cache) > 4:
+                # Keep the full library ready when switching among smaller views.
+                oldest_scope = next(key for key in self._library_scope_cache if key is not None)
+                del self._library_scope_cache[oldest_scope]
+        else:
+            self._library_scope_cache.move_to_end(scope)
+        tracks, original_titles = cached
+        query = query.strip().casefold()
+        if not query:
+            return tracks
+        return [track for track in tracks if self._track_matches_query(
+            track, query, original_titles.get(track.playlist_id, ""),
+        )]
+
+    @staticmethod
+    def _track_matches_query(track: Track, query: str, original_title: str = "") -> bool:
+        return any(query in value.casefold() for value in (
+            track.title, original_title, track.author,
+            track.display_artist, track.video_title, track.part_title,
+        ))
+
+    def _load_library_scope(self, scope: int | str | None) -> tuple[list[Track], dict]:
         if isinstance(scope, str):
             tracks = self.store.list_artist_tracks(scope)
         elif scope is None:
             tracks = self.store.list_tracks()
         else:
             tracks = self.store.list_playlist_tracks(scope)
-        query = query.strip().casefold()
-        visible_tracks = []
+        titles = {}
+        display_tracks = []
         for track in tracks:
             title = self._library_track_title(track)
-            if not query or any(query in value.casefold() for value in (
-                title, track.title, track.author, track.display_artist, track.video_title, track.part_title
-            )):
-                visible_tracks.append(track if title == track.title else replace(track, title=title))
-        return self._sort_library_entries(visible_tracks, lambda track: track.title)
+            if title != track.title:
+                titles[track.playlist_id] = track.title
+                track = replace(track, title=title)
+            display_tracks.append(track)
+        return self._sort_library_entries(display_tracks, lambda track: track.title), titles
 
     def _is_library_collection_part(self, track: Track) -> bool:
         return not track.is_standalone and track.bvid in self.library_collection_bvids
@@ -3278,16 +4093,22 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         part_title = track.part_title or f"P{track.page_number}"
         return f"{cls._aggregate_video_title(track)}-{part_title}"
 
-    def _sync_library_column_border(self):
-        if not hasattr(self, "library_column_border"):
-            return
-        rect = self.library_items.viewport().geometry()
-        self.library_column_border.setGeometry(rect.x(), rect.y(), 1, rect.height())
-        self.library_column_border.setVisible(self.skin == "excel")
-        self.library_column_border.raise_()
-
     def event(self, event):
         result = super().event(event)
+        if (event.type() in (QEvent.Type.ScreenChangeInternal, QEvent.Type.DevicePixelRatioChange)
+                and getattr(self, "skin", None) == "excel" and hasattr(self, "excel_ribbon")):
+            self._update_excel_ribbon_display_size()
+        if event.type() in (QEvent.Type.Show, QEvent.Type.WindowStateChange):
+            timer = getattr(self, "_search_page_prefetch_timer", None)
+            if timer is not None and self.isVisible() and not self.isMinimized():
+                timer.start()
+            if hasattr(self, "excel_grid_timer"):
+                self._queue_excel_grid_sync()
+        if event.type() == QEvent.Type.WindowStateChange:
+            title_bar = getattr(self, "window_title_bar", None)
+            if title_bar is not None:
+                title_bar.sync_window_state()
+                self._position_excel_caption()
         if (event.type() in (QEvent.Type.Show, QEvent.Type.WinIdChange,
                              QEvent.Type.WindowActivate, QEvent.Type.WindowStateChange)
                 and getattr(self, "_taskbar_icon_handle", None)
@@ -3295,7 +4116,35 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self._taskbar_icon_refresh_timer.start()
         return result
 
+    def nativeEvent(self, event_type, message):
+        frame = getattr(self, "_windows_frame", None)
+        if frame is not None and event_type == b"windows_generic_MSG":
+            result = frame.handle_message(message)
+            if result is not None:
+                return True, result
+        return super().nativeEvent(event_type, message)
+
     def eventFilter(self, watched, event):
+        if watched is getattr(self, "excel_ribbon", None) and event.type() == QEvent.Type.Resize:
+            self._position_excel_caption()
+        if (event.type() == QEvent.Type.Resize and watched is getattr(self, "excel_sheet_content", None)
+                and self.skin == "excel" and hasattr(self, "excel_control_borders")):
+            self._sync_excel_column_geometry()
+        if (watched is getattr(self, "sidebar_logo", None)
+                and event.type() == QEvent.Type.DevicePixelRatioChange):
+            self._refresh_sidebar_logo()
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show) and watched in (
+                getattr(self, "taskbar_icon_container", None), getattr(self, "settings_excel_cells", None)):
+            self._position_taskbar_icon_tiles()
+        if event.type() == QEvent.Type.Resize and watched in (
+            getattr(self, "page_stack", None),
+            getattr(self, "excel_content_viewport", None),
+            getattr(self, "excel_search_view", None),
+            getattr(self, "excel_history_view", None),
+            getattr(self, "library_excel_view", None),
+            getattr(self, "settings_excel_cells", None),
+        ):
+            self._queue_excel_grid_sync()
         if watched is self.search_input:
             if (event.type() == QEvent.Type.MouseButtonPress
                   and event.button() == Qt.MouseButton.LeftButton):
@@ -3306,8 +4155,17 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             item = self.search_result_row_items.get(search_item_id)
             if item is not None:
                 self._update_search_result_item_size(item)
-        if watched is self.library_items.viewport() and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
-            self._sync_library_column_border()
+        if watched is getattr(self, "library_viewport", None):
+            if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+                self.library_columns.update()
+                self._schedule_library_covers()
+            elif (self.skin == "default" and event.type() == QEvent.Type.MouseButtonPress
+                  and event.button() == Qt.MouseButton.LeftButton):
+                point = event.position().toPoint()
+                item = self.library_items.itemAt(point)
+                if item is not None and point.x() >= watched.width() - self.library_items.menu_width:
+                    self.show_library_context_menu(point)
+                    return True
         if event.type() == QEvent.Type.MouseButtonDblClick:
             item = item_for_widget(watched, "searchResultItem", self.search_result_row_items)
             if (
@@ -3339,7 +4197,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _process_pending_search_result_click(self):
         item = self.pending_search_result_click
         self.pending_search_result_click = None
-        if item is not None and self.results.row(item) >= 0:
+        if item is not None and id(item) in self.search_result_row_items:
             self.toggle_search_result_pages(item)
 
     def remove_selected(self):
@@ -3391,7 +4249,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._notify_library_change(f"已从曲库删除合集中的 {removed_count} 个分 P")
 
     def _refresh_after_library_deletion(self, removed_current: bool):
-        if removed_current:
+        if removed_current and self._playback_result_tracks is None:
             self.current_track = None
             self.stop_playback()
         self.refresh_library()
@@ -3467,9 +4325,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             return
         if not self.library_by_artist and playlist_id == self.selected_library_playlist_id:
             self.refresh_library()
-        elif self._playback_uses_library_scope and playlist_id == self._playback_library_scope:
-            self._load_playback_playlist()
-            self._update_track_navigation()
+        else:
+            self._library_scope_cache.pop(playlist_id, None)
+            if self._playback_uses_library_scope and playlist_id == self._playback_library_scope:
+                self._load_playback_playlist()
+                self._update_track_navigation()
         if added_count:
             message = f"已添加 {added_count} 首歌曲到歌单。"
         else:

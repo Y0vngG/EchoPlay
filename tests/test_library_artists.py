@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QSettings, Qt
+from PySide6.QtCore import QPoint, QPointF, QSettings, Qt
+from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QAbstractItemView, QApplication
 
@@ -49,7 +50,9 @@ class LibraryArtistTests(unittest.TestCase):
         self.app.processEvents()
 
     def toggle_browse_mode(self):
-        QTest.mouseClick(self.window.library_browse_button, Qt.MouseButton.LeftButton)
+        window = self.window
+        button = window.library_browse_modes.button(int(not window.library_by_artist))
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
         self.app.processEvents()
 
     def select_artist(self, name):
@@ -65,33 +68,24 @@ class LibraryArtistTests(unittest.TestCase):
     def test_switch_uses_the_playlist_sidebar_and_sorts_artists_and_their_tracks(self):
         window = self.window
         sidebar = window.library_playlist_list
-        title = window.library_playlist_title
-        toggle = window.library_browse_button
+        by_playlist, by_artist = window.library_browse_modes.buttons()
         sidebar.setCurrentRow(1)
         for skin in ("default", "excel"):
             window._set_skin(skin)
             for theme in ("light", "dark"):
                 window._set_theme(theme)
                 self.app.processEvents()
-                self.assertEqual(title.text(), "歌单")
-                self.assertEqual(toggle.text(), "")
-                self.assertFalse(toggle.icon().isNull())
-                self.assertEqual(toggle.toolTip(), "按歌手浏览")
-                self.assertEqual(toggle.geometry().left() - title.geometry().right() - 1, 4)
-                if skin == "default":
-                    self.assertEqual(window.add_playlist_button.geometry().right(),
-                                     window.library_playlist_header.rect().right())
+                self.assertTrue(by_playlist.isChecked())
+                self.assertTrue(by_artist.isVisible())
+                self.assertTrue(all(sidebar.item(row).icon().isNull() == (skin == "excel")
+                                    for row in range(sidebar.count())))
+                self.assertGreater(window.add_playlist_button.geometry().top(),
+                                   sidebar.geometry().bottom())
                 self.toggle_browse_mode()
-                self.assertEqual(title.text(), "歌手")
-                self.assertEqual(toggle.toolTip(), "按歌单浏览")
-                self.assertEqual(toggle.geometry().left() - title.geometry().right() - 1, 4)
+                self.assertTrue(by_artist.isChecked())
                 self.assertFalse(window.add_playlist_button.isVisible())
                 self.assertEqual([sidebar.item(i).text() for i in range(sidebar.count())],
                                  ["aster", "Zebra", "陈奕迅", "未知歌手", "周杰伦"])
-                if skin == "excel":
-                    header = window.library_playlist_header
-                    self.assertEqual(header.width(), sidebar.width())
-                    self.assertTrue(header.rect().contains(toggle.mapTo(header, QPoint())))
                 self.select_artist("周杰伦")
                 self.assertEqual(self.visible_titles(), ["A song", "Z song", "安静", "彩虹"])
                 self.select_artist("陈奕迅")
@@ -119,6 +113,46 @@ class LibraryArtistTests(unittest.TestCase):
         self.assertEqual(window.current_track.title, "彩虹")
         self.assertEqual(window.current_track.artist, "周杰伦")
 
+    def test_library_opens_from_sidebar_without_separate_tab(self):
+        window = self.window
+        window._set_skin("default")
+        window.search_nav_button.click()
+        self.assertFalse(window.library_nav_button.isVisible())
+        sidebar = window.library_playlist_list
+        current_item = sidebar.currentItem()
+        self.assertFalse(sidebar.property("libraryPageActive"))
+        QTest.mouseClick(sidebar.viewport(), Qt.MouseButton.LeftButton,
+                         pos=sidebar.visualItemRect(sidebar.currentItem()).center())
+        self.assertIs(window.page_stack.currentWidget(), window.library_tab)
+        self.assertTrue(sidebar.property("libraryPageActive"))
+
+        for button in (window.search_nav_button, window.settings_nav_button, window.sidebar_history_button):
+            button.click()
+            self.assertIs(window.navigation_group.checkedButton(), button)
+            self.assertFalse(sidebar.property("libraryPageActive"))
+            self.assertFalse(window.library_browse_modes.checkedButton().property("libraryPageActive"))
+            self.assertIs(sidebar.currentItem(), current_item)
+        window.library_browse_modes.button(1).click()
+        self.assertIs(window.page_stack.currentWidget(), window.library_tab)
+        self.assertTrue(window.library_by_artist)
+        self.assertTrue(window.library_browse_modes.checkedButton().property("libraryPageActive"))
+
+        window.library_browse_modes.button(0).click()
+        window.current_track = window.library_items.item(0).data(Qt.ItemDataRole.UserRole)
+        window.search_nav_button.click()
+        QTest.mouseClick(window.playback_title, Qt.MouseButton.LeftButton)
+        self.assertIs(window.page_stack.currentWidget(), window.search_tab)
+
+        window._set_skin("excel")
+        window.settings_nav_button.click()
+        self.assertFalse(window.library_nav_button.isVisible())
+        self.assertTrue(sidebar.isVisible())
+        self.assertFalse(sidebar.property("libraryPageActive"))
+        QTest.mouseClick(sidebar.viewport(), Qt.MouseButton.LeftButton,
+                         pos=sidebar.visualItemRect(sidebar.currentItem()).center())
+        self.assertIs(window.page_stack.currentWidget(), window.library_tab)
+        self.assertTrue(sidebar.property("libraryPageActive"))
+
     def test_large_artist_list_scrolls_and_plays_without_creating_row_widgets(self):
         self.store.add_tracks([
             Track(f"BVlarge{number}", f"Song {number:04}", "Uploader", "3:00", "", "",
@@ -142,12 +176,26 @@ class LibraryArtistTests(unittest.TestCase):
         self.assertEqual(first.text(), "Song 0000")
         self.assertEqual(last.text(), "Song 1499")
         self.assertIsNone(listing.itemWidget(first))
+        scrollbar = listing.verticalScrollBar()
+        scrollbar.setValue(scrollbar.minimum())
+        position = listing.visualItemRect(first).center()
+        for _ in range(3):
+            wheel = QWheelEvent(
+                QPointF(position), QPointF(listing.viewport().mapToGlobal(position)),
+                QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase, False,
+            )
+            QApplication.sendEvent(listing.viewport(), wheel)
+        QTest.qWait(200)
+        self.assertEqual(scrollbar.value(), 216)
         listing.scrollToItem(last, QAbstractItemView.ScrollHint.EnsureVisible)
         self.app.processEvents()
         self.assertIsNone(listing.itemWidget(last))
         position = listing.visualItemRect(last).center()
         QTest.mouseClick(listing.viewport(), Qt.MouseButton.LeftButton, pos=position)
-        QTest.mouseDClick(listing.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        with patch.object(self.store, "list_artist_tracks", wraps=self.store.list_artist_tracks) as tracks:
+            QTest.mouseDClick(listing.viewport(), Qt.MouseButton.LeftButton, pos=position)
+            tracks.assert_not_called()
         self.assertEqual(self.window.current_track.title, "Song 1499")
         self.assertEqual(len(self.window.playlist), 1500)
 
