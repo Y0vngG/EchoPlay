@@ -322,7 +322,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.account_nickname: str | None = None
         self.account_is_vip = False
         self._account_avatar_ready = False
-        self.setWindowTitle("EchoPlay powered by Young G")
+        self.setWindowTitle("EchoPlay")
         self.setMinimumSize(800, 550)
         self.settings = QSettings()
         saved_quality = self.settings.value("playback/stream_quality", DEFAULT_STREAM_QUALITY, type=str)
