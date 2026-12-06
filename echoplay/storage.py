@@ -348,32 +348,35 @@ class LibraryStore:
         title: str,
         page_number: int = 1,
         is_standalone: bool = False,
+        *,
+        artist: str | None = None,
     ) -> None:
         with self._connect() as connection:
             connection.execute(
-                """UPDATE library SET title = ?
+                """UPDATE library SET title = ?, artist = COALESCE(?, artist)
                    WHERE bvid = ? AND page_number = ? AND is_standalone = ?""",
-                (title, bvid, page_number, int(is_standalone)),
+                (title, artist, bvid, page_number, int(is_standalone)),
             )
 
-    def rename_video(self, bvid: str, title: str) -> None:
+    def rename_video(self, bvid: str, title: str, *, artist: str | None = None) -> None:
         with self._connect() as connection:
             connection.execute(
                 """UPDATE library
                    SET video_title = ?,
                        is_video_title_renamed = 1,
+                       artist = COALESCE(?, artist),
                        title = CASE WHEN part_title = '' THEN ? ELSE title END
                    WHERE bvid = ? AND is_standalone = 0""",
-                (title, title, bvid),
+                (title, artist, title, bvid),
             )
 
-    def rename_library_page(self, bvid: str, page_number: int, title: str) -> None:
+    def rename_library_page(self, bvid: str, page_number: int, title: str, *, artist: str | None = None) -> None:
         with self._connect() as connection:
             connection.execute(
                 """UPDATE library
-                   SET title = ?, part_title = ?, is_part_title_renamed = 1
+                   SET title = ?, part_title = ?, is_part_title_renamed = 1, artist = COALESCE(?, artist)
                    WHERE bvid = ? AND page_number = ? AND is_standalone = 0""",
-                (title, title, bvid, page_number),
+                (title, title, artist, bvid, page_number),
             )
 
     def get_track(self, track: Track) -> Track | None:

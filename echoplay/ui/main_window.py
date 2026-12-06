@@ -3870,15 +3870,23 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             return self._name_selected_collection(pages, selection)
         return [self._name_single_library_track(first, selection)]
 
-    def _select_library_names(self, video_title, primary_title, *, is_collection=False, allow_collection=False):
+    def _select_library_names(
+        self, video_title, primary_title, *, is_collection=False, allow_collection=False, current_track=None,
+    ):
         video = suggest_library_title(video_title)
         primary = suggest_library_title(primary_title) if primary_title != video_title else video
+        title = primary.title or video.title
+        artist = primary.artist or video.artist
+        phrases = primary.phrases + video.phrases
+        if current_track is not None:
+            title, artist = current_track.title, current_track.display_artist
+            phrases.extend((title, artist))
         suggestions = TitleSuggestions(
-            primary.title or video.title,
-            primary.artist or video.artist,
-            library_add_phrases(primary.phrases + video.phrases),
+            title, artist, library_add_phrases(phrases),
         )
-        dialog = LibraryAddDialog(suggestions, is_collection, self, allow_collection=allow_collection)
+        dialog = LibraryAddDialog(
+            suggestions, is_collection, self, allow_collection=allow_collection, renaming=current_track is not None,
+        )
         try:
             return dialog.selection()
         finally:
@@ -4381,19 +4389,31 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._notify_library_change(message)
 
     def rename_track(self, track: Track):
-        title, accepted = QInputDialog.getText(self, "重命名曲目", "曲目名称：", text=track.title)
-        title = title.strip()
-        if accepted and title:
+        pages = self._cached_video_pages(track.bvid) or ()
+        source = next((page for page in pages if page.page_number == track.page_number), track)
+        selection = self._select_library_names(
+            source.video_title or source.title, source.part_title or source.title, current_track=track,
+        )
+        if selection is None:
+            return
+        title = selection.title
+        artist = selection.artist if selection.artist_overridden else None
+        try:
             if track.is_standalone:
                 self.store.rename(
-                    track.bvid, title, track.page_number, is_standalone=True
+                    track.bvid, title, track.page_number, is_standalone=True, artist=artist,
                 )
             elif self._is_library_collection_part(track):
-                self.store.rename_library_page(track.bvid, track.page_number, title)
+                self.store.rename_library_page(track.bvid, track.page_number, title, artist=artist)
             else:
-                self.store.rename_video(track.bvid, title)
-            if self.current_track and self.current_track.playlist_id == track.playlist_id:
-                self.current_track = replace(self.current_track, title=title)
-                self.playback_title.setText(title)
-            self.refresh_library()
+                self.store.rename_video(track.bvid, title, artist=artist)
+        except sqlite3.Error:
+            logging.getLogger("echoplay.library").exception("Could not rename track %s", track.bvid)
+            self._notify_library_change("保存失败：未能更新曲目名称和歌手")
+            return
+        if self.current_track and self.current_track.playlist_id == track.playlist_id:
+            current_artist = self.current_track.artist if artist is None else artist
+            self.current_track = replace(self.current_track, title=title, artist=current_artist)
+            self._set_playback_track_info(self.current_track)
+        self.refresh_library()
 

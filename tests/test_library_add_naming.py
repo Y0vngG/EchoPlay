@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialogButtonBox, QPushButton, QScrollArea
+from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QPushButton, QScrollArea
 
 from echoplay.library_naming import TitleSuggestions, library_add_phrases, suggest_library_title
 from echoplay.models import Track
@@ -20,6 +20,56 @@ from echoplay.ui.widgets import AddToLibraryButton
 
 
 class LibraryAddNamingTests(unittest.TestCase):
+    def test_library_rename_reuses_name_and_artist_suggestions_for_selected_part(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            settings = QSettings(str(path / "settings.ini"), QSettings.Format.IniFormat)
+            store = LibraryStore(path / "library.db")
+            first = Track("BVcollection", "First", "Uploader", "03:00", "", "", part_title="First")
+            second = replace(first, page_number=2, title="Saved name", part_title="Saved name", artist="Saved artist")
+            store.add_tracks([first, second])
+            playlist = store.create_playlist("Favorites")
+            store.add_track_to_playlist(playlist, second)
+            with (
+                patch("echoplay.ui.main_window.QSettings", return_value=settings),
+                patch("echoplay.ui.main_window.load_session", return_value={}),
+                patch.object(MainWindow, "_start_worker"),
+            ):
+                window = MainWindow(store)
+                try:
+                    window.current_track = second
+                    source = replace(second, video_title="《Original song》 | 原唱：Original artist",
+                                     part_title="《Original song》")
+                    window._remember_video_pages([first, source])
+
+                    def confirm(dialog):
+                        self.assertEqual(dialog.windowTitle(), "重命名曲目")
+                        self.assertEqual(dialog.title_input.selectedText(), second.title)
+                        self.assertEqual(dialog.artist_field.text(), second.artist)
+                        self.assertEqual(dialog.join_button.text(), "保存")
+                        name_row, artist_row = dialog.findChildren(QScrollArea)
+                        for row, value in ((name_row, "Original song"), (artist_row, "Original artist")):
+                            next(button for button in row.findChildren(QPushButton)
+                                 if button.accessibleName() == value).click()
+                        dialog.join_button.click()
+                        return dialog.result()
+
+                    with patch.object(LibraryAddDialog, "exec", confirm):
+                        window.rename_track(second)
+                    updated = store.get_track(second)
+                    self.assertEqual((updated.part_title, updated.artist), ("Original song", "Original artist"))
+                    self.assertEqual(store.get_track(first), first)
+                    self.assertEqual(store.list_playlist_tracks(playlist), [updated])
+                    self.assertEqual(window.playback_title.text(), updated.title)
+                    self.assertEqual(window.playback_artist.text(), updated.artist)
+                    with patch.object(LibraryAddDialog, "exec", return_value=QDialog.DialogCode.Rejected):
+                        window.rename_track(updated)
+                    self.assertEqual(store.get_track(second), updated)
+                finally:
+                    window.close()
+                    app.processEvents()
+
     def test_suggestions_hide_standalone_symbols_but_keep_symbols_in_names(self):
         app = QApplication.instance() or QApplication([])
         phrases = library_add_phrases(["A & B", " & ", "!", "，", "♪", "歌", "7"])

@@ -32,9 +32,9 @@ class LibraryAddDialog(QDialog):
     JOIN_COLLECTION = 2
 
     def __init__(self, suggestions: TitleSuggestions, is_collection: bool, parent: QWidget, *,
-                 allow_collection: bool = False):
+                 allow_collection: bool = False, renaming: bool = False):
         super().__init__(parent)
-        self.setWindowTitle("添加合集到曲库" if is_collection else "添加到曲库")
+        self.setWindowTitle("重命名曲目" if renaming else "添加合集到曲库" if is_collection else "添加到曲库")
         self.resize(480, 0)
         self.title_from_suggestion = False
         self.artist_overridden = False
@@ -54,7 +54,7 @@ class LibraryAddDialog(QDialog):
         self.artist_field.textEdited.connect(self._artist_edited)
 
         buttons = QDialogButtonBox()
-        self.join_button = OutlinedPushButton("加入")
+        self.join_button = OutlinedPushButton("保存" if renaming else "加入")
         buttons.addButton(self.join_button, QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.addButton(OutlinedPushButton("取消"), QDialogButtonBox.ButtonRole.RejectRole)
         self.join_button.setDefault(True)
@@ -77,6 +77,8 @@ class LibraryAddDialog(QDialog):
         self.title_input.textChanged.connect(self._update_join_buttons)
         self._update_join_buttons(self.title_input.text())
         self.title_input.setFocus()
+        if renaming:
+            self.title_input.selectAll()
 
     def _update_join_buttons(self, value):
         enabled = bool(value.strip())
