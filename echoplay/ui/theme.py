@@ -114,6 +114,8 @@ class ThemeMixin:
             not excel or not self.results.count() or self._search_manual_retry_page is not None
         )
         self._set_excel_library_page(excel)
+        if excel:
+            self.settings_cache_clear.setMinimumWidth(0)
         self._set_excel_settings(excel)
         for area in (self.results, self.history_results, self.creator_results, self.favorite_results, self.library_items,
                      self.subscription_list,
@@ -281,6 +283,7 @@ class ThemeMixin:
             }}
             QPushButton[pixelOutline="true"] {{ border-color: transparent; }}
             QPushButton:disabled {{ color: {colors["muted"]}; }}
+            QPushButton#settingsManagementAction {{ text-align: center; }}
             QPushButton#videoUploaderLink {{
                 background: transparent;
                 color: {colors["muted"]};
@@ -476,7 +479,7 @@ class ThemeMixin:
             QPushButton#searchButton[pointerHover="true"] {{
                 background-color: {colors["accent"]};
             }}
-            QLineEdit, QListWidget, QComboBox {{
+            QLineEdit, QListWidget, QComboBox, QPlainTextEdit#playlistImportText {{
                 background-color: {colors["panel"]};
                 color: {colors["foreground"]};
                 border: 1px solid {colors["border"]};
@@ -500,8 +503,7 @@ class ThemeMixin:
             QListView#playlistDestinationOptions {{
                 background: {colors["panel"]};
                 color: {colors["foreground"]};
-                border: 1px solid {colors["border"]};
-                border-radius: {0 if excel else 8}px;
+                border: none;
                 padding: 4px;
                 outline: none;
             }}
@@ -537,6 +539,17 @@ class ThemeMixin:
                 color: {shortcut_conflict};
                 background: transparent;
             }}
+            QProgressBar#playlistImportProgress {{
+                color: {colors["foreground"]};
+                background-color: {colors["progress_unplayed"]};
+                border: 1px solid {colors["border"]};
+                border-radius: {0 if excel else 4}px;
+                text-align: center;
+            }}
+            QProgressBar#playlistImportProgress::chunk {{
+                background-color: {colors["accent"]};
+                border-radius: {0 if excel else 3}px;
+            }}
             QSlider::groove:horizontal {{
                 height: 6px;
                 background-color: {colors["progress_track"]};
@@ -568,6 +581,35 @@ class ThemeMixin:
                 background-color: transparent;
                 border: none;
                 outline: none;
+            }}
+            QListWidget#biliFavoriteFolders,
+            QListWidget#biliFavoriteFolders::item,
+            QListWidget#playlistImportPreview,
+            QListWidget#playlistImportPreview::item {{
+                background-color: {colors["panel"]};
+            }}
+            QListWidget#playlistImportPreview {{
+                selection-color: {colors["foreground"]};
+            }}
+            QListWidget#playlistImportPreview::item {{
+                color: {colors["foreground"]};
+            }}
+            QListWidget#biliFavoriteFolders::item {{
+                color: {colors["foreground"]};
+                min-height: 24px;
+                padding: 2px 6px;
+            }}
+            QListWidget#biliFavoriteFolders::item:hover,
+            QListWidget#playlistImportPreview::item:hover {{
+                background-color: {colors["hover"]};
+            }}
+            QListWidget#biliFavoriteFolders::indicator,
+            QListWidget#playlistImportPreview::indicator {{
+                width: 16px;
+                height: 16px;
+                image: none;
+                background-color: transparent;
+                border: none;
             }}
             QListWidget#searchResults::item:hover,
             QListWidget#searchResults::item:selected:hover {{
@@ -843,7 +885,7 @@ class ThemeMixin:
             QWidget#excelSettingsCells QPushButton#streamQualityOption:checked:enabled {{
                 background-color: {colors["accent"]};
             }}
-            QLineEdit, QListWidget, QComboBox, QKeySequenceEdit {{
+            QLineEdit, QListWidget, QComboBox, QKeySequenceEdit, QPlainTextEdit#playlistImportText {{
                 border-radius: 0;
                 border: 1px solid {colors["border"]};
             }}
@@ -1062,6 +1104,8 @@ class ThemeMixin:
             }}
         """
         self.setStyleSheet(stylesheet)
+        if not excel:
+            self.settings_cache_clear.setMinimumWidth(self.settings_export_button.sizeHint().width())
         self.progress_slider.setStyleSheet(f"""
             QToolTip {{
                 background-color: {colors["panel"]};

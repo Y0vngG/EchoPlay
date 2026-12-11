@@ -1,6 +1,6 @@
 from html import escape
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPropertyAnimation, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtWidgets import QSlider, QStyle, QStyleOptionSlider, QStylePainter, QToolTip
 
@@ -11,9 +11,13 @@ class PlaybackProgressSlider(QSlider):
     def __init__(self, parent=None):
         super().__init__(Qt.Orientation.Horizontal, parent)
         self.setMouseTracking(True)
+        self.setSingleStep(1000)
+        self.setPageStep(10000)
         self._chapters: tuple[VideoChapter, ...] = ()
         self._duration_ms = 0
         self._tooltip_chapter = None
+        self._position_animation = QPropertyAnimation(self, b"value", self)
+        self.sliderPressed.connect(self._position_animation.stop)
 
     def set_chapters(self, chapters: tuple[VideoChapter, ...]):
         self._chapters = chapters
@@ -21,9 +25,25 @@ class PlaybackProgressSlider(QSlider):
         self.update()
 
     def set_duration(self, duration_ms: int):
+        self._position_animation.stop()
         self._duration_ms = max(0, duration_ms)
-        self.setRange(0, self._duration_ms // 1000)
+        self.setRange(0, self._duration_ms)
         self.update()
+
+    def set_position(self, position_ms: int, *, smooth=False):
+        position_ms = max(self.minimum(), min(position_ms, self.maximum()))
+        animation = self._position_animation
+        current = self.value()
+        animation.stop()
+        if not smooth or position_ms <= current or not self.isVisible():
+            self.setValue(position_ms)
+            return
+
+        # Follow confirmed playback positions without predicting through a stall.
+        animation.setDuration(min(150, position_ms - current))
+        animation.setStartValue(current)
+        animation.setEndValue(position_ms)
+        animation.start()
 
     def _handle_center(self, value):
         option = QStyleOptionSlider()

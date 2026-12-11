@@ -3,11 +3,47 @@
 import ctypes
 from ctypes import wintypes
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QToolButton, QVBoxLayout
+from PySide6.QtCore import QAbstractNativeEventFilter, QEvent, QPoint, QSize, Qt
+from PySide6.QtGui import QColor, QCursor, QGuiApplication
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QToolButton, QVBoxLayout, QWidget
 
 from echoplay.ui.icons import _make_control_icon
+from echoplay.ui.widgets import text_input_surface
+
+
+class WindowsTextInputCursor(QAbstractNativeEventFilter):
+    """Answer the native cursor request when it hits an editable text surface."""
+
+    def __init__(self):
+        super().__init__()
+        user32 = ctypes.WinDLL("user32")
+        load_cursor = user32.LoadCursorW
+        load_cursor.argtypes = (wintypes.HINSTANCE, ctypes.c_void_p)
+        load_cursor.restype = wintypes.HANDLE
+        self._ibeam = load_cursor(None, 32513)  # IDC_IBEAM
+        self._set_cursor = user32.SetCursor
+        self._set_cursor.argtypes = (wintypes.HANDLE,)
+        self._set_cursor.restype = wintypes.HANDLE
+
+    def nativeEventFilter(self, event_type, address):
+        if event_type != b"windows_generic_MSG":
+            return False, 0
+        message = wintypes.MSG.from_address(int(address))
+        if message.message != 0x0020 or message.lParam & 0xffff != 1:  # WM_SETCURSOR, HTCLIENT
+            return False, 0
+        if not self._ibeam or QGuiApplication.overrideCursor() is not None:
+            return False, 0
+
+        window = QWidget.find(int(message.hWnd or 0))
+        if window is not None:
+            pos = window.mapFromGlobal(QCursor.pos())
+            if window.rect().contains(pos):
+                widget = window.childAt(pos) or window
+                editor, surface = text_input_surface(widget)
+                if editor is not None and widget is surface and editor.isEnabled() and not editor.isReadOnly():
+                    self._set_cursor(self._ibeam)
+                    return True, 1
+        return False, 0
 
 
 class WindowTitleBar(QFrame):
@@ -32,7 +68,6 @@ class WindowTitleBar(QFrame):
         self.close_button = self._add_button(layout, "关闭", window.close)
         self.close_button.setObjectName("windowCloseButton")
         self._foreground = QColor()
-        self._close_hovered = False
         self.close_button.installEventFilter(self)
 
     @staticmethod
@@ -78,24 +113,17 @@ class WindowTitleBar(QFrame):
     def apply_theme(self, foreground):
         self._foreground = QColor(foreground)
         self.minimize_button.setIcon(_make_control_icon("window_minimize", self._foreground))
-        self._refresh_close_icon(self.close_button.underMouse())
+        self._refresh_close_icon()
         self.sync_window_state()
 
-    def _refresh_close_icon(self, hovered):
-        self._close_hovered = hovered
-        color = QColor(Qt.GlobalColor.white) if hovered else self._foreground
+    def _refresh_close_icon(self):
+        color = QColor(Qt.GlobalColor.white) if self.close_button.property("pointerHover") else self._foreground
         self.close_button.setIcon(_make_control_icon("window_close", color))
 
     def eventFilter(self, watched, event):
-        if watched is self.close_button:
-            if event.type() == QEvent.Type.Enter:
-                self._refresh_close_icon(True)
-            elif event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):
-                self._refresh_close_icon(False)
-            elif event.type() in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease):
-                hovered = self.close_button.rect().contains(event.position().toPoint())
-                if self._close_hovered != hovered:
-                    self._refresh_close_icon(hovered)
+        if (event.type() == QEvent.Type.DynamicPropertyChange and watched is self.close_button
+                and event.propertyName() == b"pointerHover"):
+            self._refresh_close_icon()
         return super().eventFilter(watched, event)
 
     def sync_window_state(self):

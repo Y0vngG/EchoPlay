@@ -118,7 +118,7 @@ class PlaybackQueueTests(unittest.TestCase):
                 window._set_skin(skin)
                 slider.setEnabled(True)
                 slider.set_duration(100000)
-                slider.setValue(40)
+                slider.setValue(40000)
                 slider.set_chapters(chapters)
                 self.app.processEvents()
                 option = QStyleOptionSlider()
@@ -126,7 +126,7 @@ class PlaybackQueueTests(unittest.TestCase):
                 groove = slider.style().subControlRect(
                     QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderGroove, slider,
                 )
-                left, right = slider._handle_center(0), slider._handle_center(100)
+                left, right = slider._handle_center(0), slider._handle_center(slider.maximum())
                 y = groove.center().y()
                 point = QPoint(round(left + 0.32 * (right - left)), y)
                 self.assertEqual(slider._chapter_at(point), chapters[1])
@@ -142,6 +142,22 @@ class PlaybackQueueTests(unittest.TestCase):
                 for fraction, adjacent in ((0.2, "accent"), (0.6, "progress_unplayed")):
                     x = round((left + fraction * (right - left)) * scale)
                     self.assertNotEqual(image.pixelColor(x, round(y * scale)), QColor(colors[adjacent]))
+
+    def test_progress_slider_moves_between_samples_and_stops_on_seek(self):
+        slider = self.window.progress_slider
+        slider.set_duration(100750)
+        self.assertEqual(slider.maximum(), 100750)
+        slider.set_position(2000)
+        slider.set_position(2100, smooth=True)
+        animation = slider._position_animation
+        self.assertEqual(slider.value(), 2000)
+        animation.setCurrentTime(50)
+        self.assertEqual(slider.value(), 2050)
+        slider.sliderPressed.emit()
+        animation.setCurrentTime(100)
+        self.assertEqual(slider.value(), 2050)
+        slider.set_position(15250)
+        self.assertEqual(slider.value(), 15250)
 
     def test_same_button_opens_and_closes_the_queue_in_window_event_dispatch(self):
         button = self.window.playback_queue_button

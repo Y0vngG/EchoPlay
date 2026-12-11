@@ -19,6 +19,7 @@ from echoplay.services.bilibili import fetch_video_pages
 from echoplay.storage import LibraryStore
 from echoplay.ui.main_window import MainWindow
 from echoplay.ui.library_add_dialog import LibraryAddDialog
+from echoplay.ui.playlist_create_dialog import PlaylistCreateDialog
 
 
 class LibraryArtistTests(unittest.TestCase):
@@ -186,7 +187,12 @@ class LibraryArtistTests(unittest.TestCase):
         self.assertEqual([sidebar.item(0).text(), window.library_title.text()], ["全部收藏"] * 2)
         self.assertEqual(window.add_playlist_button.text(), "新建收藏夹")
         self.assertEqual(self.visible_titles(), [])
-        with patch.object(QInputDialog, "getText", return_value=("收藏", True)):
+        def create_empty_folder(dialog):
+            dialog.name_input.setText("收藏")
+            dialog.accept()
+            return dialog.result()
+
+        with patch.object(PlaylistCreateDialog, "exec", create_empty_folder):
             window.add_playlist_button.click()
         self.assertEqual(window.selected_favorite_folder_id, self.playlist_id)
         self.assertEqual(sidebar.currentItem().text(), "收藏")

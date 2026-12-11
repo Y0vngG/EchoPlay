@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum, IntEnum
 from html import escape
 from math import ceil
+from pathlib import Path
 from time import monotonic
 import logging
 from random import shuffle
@@ -92,6 +93,7 @@ from echoplay.services.bilibili import (
     is_video_link,
     normalize_video_id,
     search_creator_public_videos,
+    search_keyword_candidates,
     search_videos,
 )
 from echoplay.services.playback import (
@@ -107,6 +109,8 @@ from echoplay.services.stream_quality import STREAM_QUALITIES, DEFAULT_STREAM_QU
 from echoplay.storage import LibraryStore, PLAYBACK_HISTORY_LIMIT
 from echoplay.ui.icons import _set_taskbar_large_icon, _asset_path, _make_brand_logo, _make_control_icon
 from echoplay.ui.library_add_dialog import LibraryAddDialog, choose_playlist_destination
+from echoplay.services.playlist_import_job import finish_import_job
+from echoplay.ui.playlist_create_dialog import PlaylistCreateDialog
 from echoplay.ui.library_helpers import item_for_widget
 from echoplay.ui.playback_queue_popup import PlaybackQueuePopup
 from echoplay.ui.playback_slider import PlaybackProgressSlider
@@ -120,7 +124,7 @@ from echoplay.ui.widgets import (
     OutlinedPushButton,
     OutlinedToolButton,
     ButtonPointerState,
-    DialogControlOutlines,
+    ControlAppearance,
     ExcelControlBorders,
     ExcelPageGrid,
     ThemeToggle,
@@ -145,7 +149,7 @@ from echoplay.ui.widgets import (
     worksheet_column_edges,
 )
 from echoplay.ui.workers import Worker
-from echoplay.ui.window_frame import WindowTitleBar, WindowsWindowFrame
+from echoplay.ui.window_frame import WindowTitleBar, WindowsTextInputCursor, WindowsWindowFrame
 
 if TYPE_CHECKING:
     from echoplay.ui.login_dialog import BilibiliLoginDialog
@@ -524,6 +528,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self._update_excel_sheet_content_minimum_height
         )
         self.page_stack.currentChanged.connect(lambda _: self._search_page_prefetch_timer.start())
+        self.page_stack.currentChanged.connect(self._sync_cache_monitor)
 
         self.excel_sheet_area = QWidget()
         self.excel_sheet_area.setObjectName("excelSheetArea")
@@ -557,8 +562,12 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.setCentralWidget(root)
         self.button_pointer_state = ButtonPointerState(self)
         self.result_row_pointer_state = ButtonPointerState(self)
-        self.dialog_control_outlines = DialogControlOutlines(self)
-        QGuiApplication.instance().installEventFilter(self.dialog_control_outlines)
+        self.control_appearance = ControlAppearance(self)
+        QGuiApplication.instance().installEventFilter(self.control_appearance)
+        self._native_text_cursor = None
+        if QGuiApplication.platformName() == "windows":
+            self._native_text_cursor = WindowsTextInputCursor()
+            QGuiApplication.instance().installNativeEventFilter(self._native_text_cursor)
         for button in self.findChildren(QAbstractButton):
             button.installEventFilter(self.button_pointer_state)
         outline_cells = (
@@ -575,6 +584,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         )
         self._setup_shortcuts()
         self._apply_theme()
+        self._sync_cache_monitor()
         self.media_player.seekableChanged.connect(self.progress_slider.setEnabled)
         self.progress_slider.setEnabled(False)
         self.refresh_library()
@@ -1021,7 +1031,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.search_history_popup.dismissedByKeyboard.connect(self._dismiss_search_suggestions)
         self.search_input.textChanged.connect(self._schedule_search_suggestions)
         self.search_input.compositionChanged.connect(self._search_composition_changed)
-        self.search_input.setCursor(Qt.CursorShape.IBeamCursor)
         self.search_input.installEventFilter(self)
         self.search_history_model.setStringList(self.store.list_search_history())
         self.search_button = OutlinedPushButton()
@@ -1430,18 +1439,23 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         listing = self.library_excel_layout.scroll_area
         self.library_content_controls.removeWidget(self.library_filter)
         self.library_default_view.layout().removeWidget(listing)
+        self.library_default_view.layout().removeWidget(self.library_batch_bar)
         self.library_excel_layout.removeWidget(self.library_filter)
         self.library_excel_layout.removeWidget(listing)
+        self.library_excel_layout.removeWidget(self.library_batch_bar)
 
         if excel:
             self.library_excel_layout.addWidget(self.library_filter, 1, 0, 1, 12)
             self.library_excel_layout.addWidget(listing, 2, 0, 1, 12)
+            self.library_excel_layout.addWidget(self.library_batch_bar, 3, 0, 1, 12)
         else:
             self.library_content_controls.addWidget(self.library_filter, 1)
             self.library_default_view.layout().insertWidget(2, listing, 1)
+            self.library_default_view.layout().addWidget(self.library_batch_bar)
         self.library_tab.setCurrentWidget(target_view)
         self.library_filter.show()
         listing.show()
+        self.library_batch_bar.setVisible(self.library_items.multi_select)
 
     def _update_library_listing(self):
         current = self.library_excel_layout.scroll_area
@@ -1577,6 +1591,20 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.library_status = QLabel()
         self.library_status.setObjectName("mutedText")
         layout.addWidget(self.library_status)
+        self.library_batch_bar = QWidget()
+        batch_layout = QHBoxLayout(self.library_batch_bar)
+        batch_layout.setContentsMargins(6, 3, 6, 3)
+        self.library_selection_count = QLabel("已选 0 项")
+        self.library_batch_actions = OutlinedPushButton("批量操作")
+        self.library_batch_actions.clicked.connect(self._show_library_batch_menu)
+        self.library_exit_multi_select = OutlinedPushButton("退出多选")
+        self.library_exit_multi_select.clicked.connect(lambda: self._set_library_multi_select(False))
+        batch_layout.addWidget(self.library_selection_count, 1)
+        batch_layout.addWidget(self.library_batch_actions)
+        batch_layout.addWidget(self.library_exit_multi_select)
+        layout.addWidget(self.library_batch_bar)
+        self.library_batch_bar.hide()
+        self.library_items.itemSelectionChanged.connect(self._update_library_selection_count)
 
         self.library_excel_view = QWidget()
         self.library_excel_view.setObjectName("excelLibraryView")
@@ -1623,6 +1651,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _set_library_browse_mode(self, mode: _LibraryMode):
         if self._library_mode == mode:
             return
+        self._set_library_multi_select(False)
         self._library_mode = mode
         self._update_library_listing()
         self.library_browse_modes.button(mode).setChecked(True)
@@ -1700,6 +1729,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if current != [artist for artist, _name in entries]:
             selected = self._populate_library_sidebar(entries, self.selected_library_artist)
             if selected != self.selected_library_artist:
+                self._set_library_multi_select(False)
                 self.selected_library_artist = selected
                 if self._playback_follows_library_view():
                     self._playback_queue_tail = None
@@ -1717,6 +1747,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         else:
             if collection_id == self.selected_library_playlist_id:
                 return
+            self._set_library_multi_select(False)
             self.selected_library_playlist_id = collection_id
         if collection_id is None:
             self.library_filter.clear()
@@ -1752,6 +1783,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if selected == (scope.folder_id if isinstance(scope, _FavoritesScope) else scope):
             return
         if self.library_by_artist:
+            self._set_library_multi_select(False)
             self.selected_library_artist = selected
             if self._playback_follows_library_view():
                 self._playback_queue_tail = None
@@ -1778,14 +1810,43 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _create_library_playlist(self):
         favorites = self._viewing_favorites
         kind = "收藏夹" if favorites else "歌单"
-        name, accepted = QInputDialog.getText(self, f"新建{kind}", f"{kind}名称：")
-        name = name.strip()
-        if not accepted or not name:
-            return
+        checkpoint_path = self.store.path.with_suffix(".import-progress.sqlite3")
+        dialog = PlaylistCreateDialog(
+            self, dict(self.bilibili_cookies), self._start_worker, checkpoint_path,
+            playlists=self.store.list_playlists(favorites=favorites), favorites=favorites,
+        )
         try:
-            playlist_id = self.store.create_playlist(name, favorites=favorites)
+            if not dialog.exec():
+                return
+            name = dialog.name_input.text().strip()
+            completed_job_id = dialog.completed_job_id
+            destination_selected = dialog.destination_selected
+            destination_id = dialog.destination_playlist_id
+            rename_imported_tracks = dialog.source.currentData() in ("text", "online")
+            favorite_playlists = [] if destination_selected else dialog.favorite_playlists
+            tracks = dialog.destination_tracks if destination_selected else ([] if favorite_playlists else dialog.tracks)
+        finally:
+            dialog.deleteLater()
+        try:
+            if destination_selected:
+                if favorites:
+                    self.store.add_favorites(tracks, destination_id)
+                else:
+                    self.store.add_tracks(tracks, playlist_id=destination_id, preserve_existing=True,
+                                          rename_imported_tracks=rename_imported_tracks)
+                playlist_id = destination_id
+            elif favorite_playlists:
+                playlist_ids = self.store.import_favorite_playlists(favorite_playlists, favorites=favorites)
+                playlist_id = playlist_ids[0]
+            elif tracks and not favorites:
+                playlist_id = self.store.add_tracks(
+                    tracks, new_playlist_name=name, rename_imported_tracks=rename_imported_tracks,
+                )
+            else:
+                playlist_id = self.store.create_playlist(name, favorites=favorites, favorite_tracks=tracks)
         except sqlite3.IntegrityError:
-            QMessageBox.warning(self, "创建失败", f"已存在同名{kind}。")
+            message = f"目标{kind}已不存在，请重新选择。" if destination_selected else f"已存在同名{kind}。"
+            QMessageBox.warning(self, "导入失败" if destination_selected else "创建失败", message)
             return
         except sqlite3.Error as exc:
             logging.getLogger("echoplay.library").exception(
@@ -1793,10 +1854,19 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             )
             QMessageBox.warning(self, "创建失败", str(exc))
             return
+        if completed_job_id is not None:
+            try:
+                finish_import_job(checkpoint_path, completed_job_id)
+            except sqlite3.Error:
+                logging.getLogger("echoplay.library").exception("Could not clear completed import progress")
         self._set_library_collection_id(playlist_id)
         self._refresh_library_playlists()
         self.refresh_library()
         self.page_stack.setCurrentWidget(self.library_tab)
+        if favorite_playlists:
+            self._notify_library_change(f"已导入 {len(favorite_playlists)} 个 B 站收藏夹。")
+        elif tracks:
+            self._notify_library_change(f"已导入 {len(tracks)} 首歌曲。")
 
     def _rename_library_playlist(self):
         favorites = self._viewing_favorites
@@ -2141,6 +2211,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._history_recorded_play_id = None
         self._update_track_navigation()
         self._set_playback_track_info(track)
+        if track.is_local:
+            self._play_local_track(track)
+            return
         self._set_playback_status(_PlaybackStatus.RESOLVING)
         if cached_audio is not None:
             stream, data = cached_audio
@@ -2155,6 +2228,23 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 self._audio_stream_failed.emit(play_id, message)
         )
         self._start_worker(worker)
+
+    def _play_local_track(self, track: Track):
+        source = QUrl(track.page_url)
+        filename = source.toLocalFile()
+        if not filename or not Path(filename).is_file():
+            self._playback_failed(f"找不到本地音频文件：{filename or track.title}")
+            return
+
+        self.pending_play_id = None
+        self.active_play_id = track.playback_id
+        self._set_playback_status(_PlaybackStatus.DECODING)
+        self._set_play_pause_action("pause")
+        self._update_track_navigation()
+        self._playback_start_timer.start()
+        self.media_player.setSource(source)
+        if self.active_play_id == track.playback_id:
+            self.media_player.play()
 
     def _update_playback_source(
         self, from_library_view: bool, *, from_search: bool, result_tracks: tuple[Track, ...] | None,
@@ -2433,6 +2523,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if not upcoming:
             return
         target = upcoming[0]
+        if target.is_local or (self.current_track is not None and self.current_track.is_local):
+            return
         if (self._next_audio_prefetch is not None
                 and self._next_audio_prefetch.track.playback_id == target.playback_id):
             return
@@ -2464,7 +2556,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             details = f"（媒体状态：{media_status}）"
             if error:
                 details += f"\n{error}"
-            self._playback_failed(f"音频已接收，但无法开始播放{details}")
+            message = "无法开始播放本地音频" if self.current_track.is_local else "音频已接收，但无法开始播放"
+            self._playback_failed(f"{message}{details}")
 
     def _set_playback_track_info(self, track: Track):
         self.playback_title.setText(track.title)
@@ -2475,7 +2568,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _longest_playback_status_width(self) -> int:
         self.playback_status.ensurePolished()
         metrics = self.playback_status.fontMetrics()
-        captions = (f"{quality} · {status.value}" for quality in STREAM_QUALITIES for status in _PlaybackStatus)
+        captions = (f"{source} · {status.value}"
+                    for source in (*STREAM_QUALITIES, "本地音频") for status in _PlaybackStatus)
         return max(metrics.horizontalAdvance(caption) for caption in captions)
 
     def _size_initial_window_for_playback_status(self):
@@ -2510,7 +2604,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _set_playback_status(self, status: _PlaybackStatus, *, detail: str = ""):
         self._current_playback_status = status
         self._playback_status_detail = detail
-        caption = f"{self.stream_quality} · {status.value}"
+        is_local = status != _PlaybackStatus.STOPPED and getattr(self.current_track, "is_local", False)
+        source = "本地音频" if is_local else self.stream_quality
+        caption = f"{source} · {status.value}"
         self.playback_status.setText(caption)
         self.playback_status.setToolTip(f"{caption}\n{detail}" if detail else caption)
 
@@ -2678,7 +2774,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
     def _on_position_changed(self, position: int):
         if not self._seeking and self._pending_seek_position is None:
-            self.progress_slider.setValue(max(0, position // 1000))
+            playing = self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            self.progress_slider.set_position(position, smooth=playing)
         displayed_position = (
             self._pending_seek_position
             if self._pending_seek_position is not None
@@ -2700,7 +2797,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._seeking = False
         if not self.media_player.isSeekable():
             return
-        position = self.progress_slider.value() * 1000
+        position = self.progress_slider.value()
         resume_playback = (
             self._resume_after_download
             if self._pending_seek_position is not None
@@ -2730,6 +2827,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             "Playback state changed: track=%s state=%s media_status=%s",
             self.active_play_id, state.name, self.media_player.mediaStatus().name,
         )
+        if (state != QMediaPlayer.PlaybackState.PlayingState
+                and not self._seeking and self._pending_seek_position is None):
+            self.progress_slider.set_position(self.media_player.position())
         if state == QMediaPlayer.PlaybackState.PlayingState:
             if (self._record_current_play_in_history and self.current_track is not None
                     and self.active_play_id == self.current_track.playback_id
@@ -2821,6 +2921,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             else:
                 self._set_playback_status(_PlaybackStatus.AUDIO_READY)
         elif status == QMediaPlayer.MediaStatus.StalledMedia:
+            if not self._seeking and self._pending_seek_position is None:
+                self.progress_slider.set_position(self.media_player.position())
             self._set_playback_status(_PlaybackStatus.WAITING_FOR_DATA)
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
             self._playback_failed(
@@ -3193,7 +3295,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
     def closeEvent(self, event):
         self._release_global_shortcuts()
-        QGuiApplication.instance().removeEventFilter(self.dialog_control_outlines)
+        QGuiApplication.instance().removeEventFilter(self.control_appearance)
+        if self._native_text_cursor is not None:
+            QGuiApplication.instance().removeNativeEventFilter(self._native_text_cursor)
         if self.isVisible():
             self.settings.setValue("window/geometry", self.saveGeometry())
             self.settings.sync()
@@ -3203,6 +3307,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._creator_generation += 1
         self._creator_retry_timer.stop()
         self._taskbar_icon_refresh_timer.stop()
+        self._cache_monitor.stop()
         self._library_filter_timer.stop()
         self._search_page_prefetch_timer.stop()
         self.search_history_popup.hide()
@@ -3394,12 +3499,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.search_history_model.setStringList(self.store.list_search_history())
         self.search_keyword = keyword
         self.search_has_more = True
-        if normalize_video_id(keyword) is None:
-            compact = "".join(keyword.split())
-            variants = (compact, keyword.upper(), compact.upper())
-            self._remaining_search_keywords = list(dict.fromkeys(
-                variant for variant in variants if variant != keyword
-            ))
+        self._remaining_search_keywords = list(search_keyword_candidates(keyword)[1:])
         self.search_status.setText("正在搜索 B 站公开视频…")
         self._start_keyword_search(keyword, page=1)
 
@@ -3697,18 +3797,24 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 collection_badge, 0, Qt.AlignmentFlag.AlignVCenter
             )
             info_layout.addLayout(title_row)
-            uploader = QPushButton(track.author or "UP")
-            uploader.setObjectName("videoUploaderLink")
-            uploader.setMaximumWidth(180)
-            uploader.setCursor(Qt.CursorShape.PointingHandCursor)
-            uploader.setToolTip(f"打开 {track.author} 的 B 站主页" if track.author else "打开上传者的 B 站主页")
-            uploader.setAccessibleName(uploader.toolTip())
-            uploader.clicked.connect(lambda _checked=False, track=track: self._open_video_uploader(track))
-            uploader.installEventFilter(self.button_pointer_state)
             metadata_layout = QHBoxLayout()
             metadata_layout.setSpacing(6)
-            metadata_layout.addWidget(uploader, 0, Qt.AlignmentFlag.AlignVCenter)
-            metadata = QLabel(f"·  {track.duration}" if track.duration else "")
+            if track.is_local:
+                artist = QLabel(track.display_artist)
+                artist.setObjectName("mutedText")
+                metadata_layout.addWidget(artist)
+            else:
+                uploader = QPushButton(track.author or "UP")
+                uploader.setObjectName("videoUploaderLink")
+                uploader.setMaximumWidth(180)
+                uploader.setCursor(Qt.CursorShape.PointingHandCursor)
+                uploader.setToolTip(f"打开 {track.author} 的 B 站主页" if track.author else "打开上传者的 B 站主页")
+                uploader.setAccessibleName(uploader.toolTip())
+                uploader.clicked.connect(lambda _checked=False, track=track: self._open_video_uploader(track))
+                uploader.installEventFilter(self.button_pointer_state)
+                metadata_layout.addWidget(uploader, 0, Qt.AlignmentFlag.AlignVCenter)
+            separator = "·  " if not track.is_local or track.display_artist else ""
+            metadata = QLabel(f"{separator}{track.duration}" if track.duration else "")
             metadata.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             metadata.setObjectName("mutedText")
             metadata_layout.addWidget(metadata)
@@ -4054,6 +4160,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         return pages
 
     def _open_video_uploader(self, track: Track):
+        if track.is_local:
+            return
         pages = self._cached_video_pages(track.bvid)
         uploader_id = track.uploader_id or (pages[0].uploader_id if pages else None)
         if uploader_id:
@@ -4760,6 +4868,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 self._library_add_request = None
                 report(f"读取分 P 失败：{message}")
 
+        if track.is_local:
+            loaded([track])
+            return
         if from_history:
             video_title = self._aggregate_video_title(track)
             part_title = track.part_title or track.title.partition(f" - P{track.page_number} ")[2] or track.title
@@ -5152,7 +5263,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 watched.unsetCursor()
             elif event.type() in (
                 QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick,
-            ) and event.button() == Qt.MouseButton.LeftButton:
+            ) and event.button() == Qt.MouseButton.LeftButton and not self.library_items.multi_select:
                 point = event.position().toPoint()
                 track = self.library_items.uploader_at(point)
                 if track is not None:
@@ -5258,6 +5369,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.refresh_library()
 
     def show_library_context_menu(self, position):
+        if self.library_items.multi_select:
+            return
         item = self.library_items.itemAt(position)
         if item is None:
             return
@@ -5268,15 +5381,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         menu = QMenu(self)
         play_action = menu.addAction("播放")
         rename_action = menu.addAction("重命名")
+        multi_select_action = menu.addAction("多选")
         menu.addSeparator()
-        add_to_playlist_menu = menu.addMenu("添加到歌单")
-        playlist_actions = {}
-        for playlist_id, name in self.store.list_playlists():
-            action = add_to_playlist_menu.addAction(name)
-            playlist_actions[action] = playlist_id
-        if not playlist_actions:
-            no_playlists_action = add_to_playlist_menu.addAction("暂无歌单")
-            no_playlists_action.setEnabled(False)
+        playlist_actions = self._add_library_playlist_menu(menu)
         favorite_actions = self._add_favorite_menu(menu)
         remove_from_playlist_action = None
         if not self.library_by_artist and self.selected_library_playlist_id is not None:
@@ -5287,8 +5394,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if self._is_library_collection_part(track):
             remove_collection_action = menu.addAction("删除所在合集视频")
         menu.addSeparator()
-        copy_action = menu.addAction("复制视频链接")
-        open_action = menu.addAction("在浏览器中打开视频")
+        copy_action = menu.addAction("复制文件路径" if track.is_local else "复制视频链接")
+        open_action = None if track.is_local else menu.addAction("在浏览器中打开视频")
         chosen = self.library_items.exec_item_menu(menu, item, position)
         if chosen is None:
             return
@@ -5296,6 +5403,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self.play_library_track(item)
         elif chosen == rename_action:
             self.rename_track(track)
+        elif chosen == multi_select_action:
+            self._set_library_multi_select(True)
         elif chosen in playlist_actions:
             self._add_library_track_to_playlist(
                 playlist_actions[chosen], track
@@ -5311,7 +5420,64 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         elif chosen == open_action:
             QDesktopServices.openUrl(QUrl(track.page_url))
         elif chosen == copy_action:
-            QGuiApplication.clipboard().setText(track.page_url)
+            QGuiApplication.clipboard().setText(QUrl(track.page_url).toLocalFile() if track.is_local else track.page_url)
+
+    def _set_library_multi_select(self, enabled):
+        if self.library_items.multi_select == enabled:
+            return
+        self.library_items.set_multi_select(enabled)
+        self.library_columns.update()
+        self.library_viewport.unsetCursor()
+        self.library_batch_bar.setVisible(enabled)
+        self._update_library_selection_count()
+
+    def _update_library_selection_count(self):
+        if self.library_items.multi_select:
+            count = len(self.library_items.selectedItems())
+            self.library_selection_count.setText(f"已选 {count} 项")
+            self.library_batch_actions.setEnabled(count > 0)
+
+    def _show_library_batch_menu(self):
+        tracks = [item.data(Qt.ItemDataRole.UserRole) for item in self.library_items.selectedItems()]
+        if not self.library_items.multi_select or not tracks:
+            return
+        menu = QMenu(self)
+        playlist_actions = self._add_library_playlist_menu(menu)
+        favorite_actions = self._add_favorite_menu(menu)
+        copy_action = menu.addAction("复制链接" if any(track.is_local for track in tracks) else "复制视频链接")
+        menu.addSeparator()
+        remove_from_playlist = None
+        if not self.library_by_artist and self.selected_library_playlist_id is not None:
+            remove_from_playlist = menu.addAction("从当前歌单移除")
+        remove_action = menu.addAction("从曲库删除")
+        button = self.library_batch_actions
+        chosen = None
+        try:
+            menu.ensurePolished()
+            chosen = menu.exec(button.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+            if chosen is None:
+                return
+            if chosen in playlist_actions:
+                self._add_library_tracks_to_playlist(playlist_actions[chosen], tracks)
+            elif chosen in favorite_actions:
+                self._add_library_favorites(tracks, favorite_actions[chosen])
+            elif chosen == copy_action:
+                QGuiApplication.clipboard().setText("\n".join(dict.fromkeys(track.page_url for track in tracks)))
+            elif chosen == remove_from_playlist:
+                self._remove_selected_from_library_playlist()
+            elif chosen == remove_action:
+                self.remove_selected()
+        finally:
+            menu.deleteLater()
+            if chosen is not None:
+                self._set_library_multi_select(False)
+
+    def _add_library_playlist_menu(self, menu: QMenu) -> dict:
+        submenu = menu.addMenu("添加到歌单")
+        actions = {submenu.addAction(name): playlist_id for playlist_id, name in self.store.list_playlists()}
+        if not actions:
+            submenu.addAction("暂无歌单").setEnabled(False)
+        return actions
 
     def _add_favorite_menu(self, menu: QMenu) -> dict:
         submenu = menu.addMenu("收藏到")
@@ -5323,19 +5489,25 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         return actions
 
     def _add_favorite(self, track: Track, folder_id: int | None):
-        if not track.is_standalone:
-            pages = self._cached_video_pages(track.bvid)
-            if pages:
-                track = replace(track, page_count=len(pages))
+        self._add_library_favorites([track], folder_id)
+
+    def _add_library_favorites(self, tracks: list[Track], folder_id: int | None):
+        favorites = []
+        for track in tracks:
+            pages = None if track.is_standalone else self._cached_video_pages(track.bvid)
+            favorites.append(replace(track, page_count=len(pages)) if pages else track)
         try:
-            added = self.store.add_favorite(track, folder_id)
+            added = self.store.add_favorites(favorites, folder_id)
         except sqlite3.Error:
-            logging.getLogger("echoplay.library").exception("Could not favorite %s", track.bvid)
+            logging.getLogger("echoplay.library").exception("Could not add favorites")
             self._notify_library_change("收藏失败，请重试。")
             return
         if added:
             self._refresh_favorites()
-        self._notify_library_change("已收藏。" if added else "已在该收藏中。")
+        if added and len(tracks) > 1:
+            self._notify_library_change(f"已收藏 {added} 项。")
+        else:
+            self._notify_library_change("已收藏。" if added else "已在该收藏中。")
 
     def _invalidate_favorite_scopes(self):
         for scope in tuple(self._library_scope_cache):
@@ -5370,8 +5542,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         remove_from_folder = menu.addAction("从当前收藏夹移除") if folder_id is not None else None
         unfavorite = menu.addAction("取消收藏")
         menu.addSeparator()
-        copy_action = menu.addAction("复制视频链接")
-        open_action = menu.addAction("在浏览器中打开视频")
+        copy_action = menu.addAction("复制文件路径" if track.is_local else "复制视频链接")
+        open_action = None if track.is_local else menu.addAction("在浏览器中打开视频")
         row = self.search_result_containers[id(item)].findChild(SearchResultRow)
         chosen = listing.exec_item_menu(menu, item, position, row_widget=row)
         if chosen is None:
@@ -5386,7 +5558,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         elif chosen in (remove_from_folder, unfavorite):
             self._remove_favorites(folder_id if chosen == remove_from_folder else None)
         elif chosen == copy_action:
-            QGuiApplication.clipboard().setText(track.page_url)
+            QGuiApplication.clipboard().setText(QUrl(track.page_url).toLocalFile() if track.is_local else track.page_url)
         elif chosen == open_action:
             QDesktopServices.openUrl(QUrl(track.page_url))
 
@@ -5426,15 +5598,16 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _add_library_track_to_playlist(
         self, playlist_id: int, track: Track, *, whole_video: bool = False
     ):
-        tracks = [track]
+        self._add_library_tracks_to_playlist(playlist_id, [track], whole_video=whole_video)
+
+    def _add_library_tracks_to_playlist(self, playlist_id: int, tracks: list[Track], *, whole_video=False):
         try:
-            if whole_video and not track.is_standalone:
-                tracks = self.store.list_collection_tracks(track.bvid) or tracks
+            if whole_video and not tracks[0].is_standalone:
+                tracks = self.store.list_collection_tracks(tracks[0].bvid) or tracks
             added_count = self.store.add_tracks_to_playlist(playlist_id, tracks)
         except sqlite3.Error as exc:
             logging.getLogger("echoplay.library").exception(
-                "Could not add track %s to playlist %d",
-                track.bvid,
+                "Could not add tracks to playlist %d",
                 playlist_id,
             )
             QMessageBox.warning(self, "添加失败", str(exc))

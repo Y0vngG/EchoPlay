@@ -551,6 +551,20 @@ class ResourceOptimizationTests(unittest.TestCase):
                 self.app.processEvents()
                 self.assertTrue(caption.isAncestorOf(window.sidebar_brand))
                 self.assertEqual(caption.width(), window.centralWidget().width())
+
+                def close_icon_color():
+                    image = caption.close_button.icon().pixmap(QSize(24, 24)).toImage()
+                    return image.pixelColor(image.width() // 2, image.height() // 2).name()
+
+                close_button = caption.close_button
+                close_button.setProperty("pointerHover", False)
+                close_button.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+                try:
+                    caption.apply_theme(window._theme_colors()["foreground"])
+                    self.assertEqual(close_icon_color(), window._theme_colors()["foreground"])
+                finally:
+                    close_button.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+
                 caption.maximize_button.click()
                 self.assertTrue(window.isMaximized())
                 self.assertEqual(caption.maximize_button.accessibleName(), "还原")
@@ -560,6 +574,7 @@ class ResourceOptimizationTests(unittest.TestCase):
                 self.assertTrue(window.isMinimized())
                 window.showNormal()
                 window._set_skin("excel")
+                self.app.processEvents()
                 self.assertTrue(window.sidebar_brand.isHidden())
                 self.assertTrue(window.excel_headers.isAncestorOf(window.excel_sheet_title))
                 self.assertTrue(window.excel_sheet_title.isVisible())
@@ -585,6 +600,12 @@ class ResourceOptimizationTests(unittest.TestCase):
                         QApplication.sendEvent(button, enter)
                         self.assertEqual(button.grab().toImage().pixelColor(4, 4).name(), expected)
                         QApplication.sendEvent(button, QEvent(QEvent.Type.Leave))
+                    window.button_pointer_state._set_hovered(close_button)
+                    self.assertEqual(close_icon_color(), "#ffffff")
+                    self.assertEqual(close_button.grab().toImage().pixelColor(4, 4).name(), "#c42b1c")
+                    with patch.object(QApplication, "widgetAt", return_value=None):
+                        window.button_pointer_state._check_pointer()
+                    self.assertEqual(close_icon_color(), window._theme_colors()["foreground"])
                 self.assertEqual(caption.maximize_button.accessibleName(), "最大化")
                 caption.maximize_button.click()
                 self.app.processEvents()

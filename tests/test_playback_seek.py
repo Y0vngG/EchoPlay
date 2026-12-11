@@ -20,7 +20,7 @@ class PlaybackSeekTests(unittest.TestCase):
             else QMediaPlayer.PlaybackState.PausedState
         )
         slider = Mock()
-        slider.value.return_value = 20
+        slider.value.return_value = 20250
         return SimpleNamespace(
             media_player=player, progress_slider=slider, elapsed_label=Mock(),
             audio_buffer=SimpleNamespace(producer_done=False),
@@ -31,7 +31,7 @@ class PlaybackSeekTests(unittest.TestCase):
     def test_seek_while_downloading_applies_immediately(self):
         window = self.window()
         MainWindow._finish_seek(window)
-        window.media_player.setPosition.assert_called_once_with(20000)
+        window.media_player.setPosition.assert_called_once_with(20250)
         window.media_player.play.assert_called_once()
         window.media_player.pause.assert_not_called()
         self.assertIsNone(window._pending_seek_position)
@@ -40,13 +40,13 @@ class PlaybackSeekTests(unittest.TestCase):
     def test_paused_seek_keeps_paused(self):
         window = self.window(playing=False)
         MainWindow._finish_seek(window)
-        window.media_player.setPosition.assert_called_once_with(20000)
+        window.media_player.setPosition.assert_called_once_with(20250)
         window.media_player.play.assert_not_called()
 
     def test_new_seek_replaces_deferred_seek_and_restores_playback(self):
         window = self.window(playing=False, pending=5000, resume=True)
         MainWindow._finish_seek(window)
-        window.media_player.setPosition.assert_called_once_with(20000)
+        window.media_player.setPosition.assert_called_once_with(20250)
         window.media_player.play.assert_called_once()
         self.assertIsNone(window._pending_seek_position)
         self.assertFalse(window._resume_after_download)

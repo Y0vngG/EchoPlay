@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 
 
+LOCAL_TRACK_PREFIX = "local-"
+
+
 @dataclass(frozen=True)
 class CreatorSubscription:
     uploader_id: int
@@ -34,6 +37,10 @@ class Track:
     page_count: int | None = None
     uploader_id: int | None = None
     published_at: int | None = None
+
+    @property
+    def is_local(self) -> bool:
+        return self.bvid.startswith(LOCAL_TRACK_PREFIX)
 
     @property
     def display_artist(self) -> str:

@@ -44,7 +44,9 @@ WEB_HEADERS = {
 
 
 class BilibiliError(RuntimeError):
-    pass
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 class SearchResults(list[Track]):
@@ -67,7 +69,8 @@ def _get_json(url: str, headers: dict[str, str] | None = None) -> dict:
     except Exception as exc:
         raise BilibiliError(f"请求 B 站失败：{exc}") from exc
     if payload.get("code") != 0:
-        raise BilibiliError(payload.get("message") or f"B 站返回错误码 {payload.get('code')}")
+        code = payload.get("code")
+        raise BilibiliError(payload.get("message") or f"B 站返回错误码 {code}", code=code)
     return payload.get("data") or {}
 
 
@@ -116,6 +119,14 @@ def normalize_video_id(value: str) -> str | None:
     if re.fullmatch(r"(?i:av)[0-9]+", value):
         return value.lower()
     return None
+
+
+def search_keyword_candidates(keyword: str) -> tuple[str, ...]:
+    keyword = keyword.strip()
+    if normalize_video_id(keyword) is not None:
+        return (keyword,)
+    compact = "".join(keyword.split())
+    return tuple(dict.fromkeys((keyword, compact, keyword.upper(), compact.upper())))
 
 
 def is_video_link(value: str) -> bool:
@@ -308,6 +319,16 @@ def cached_cover(url):
         if data is not None:
             _COVER_CACHE[url] = data
         return data
+
+
+def cover_cache_bytes() -> int:
+    with _COVER_CACHE_LOCK:
+        return sum(map(len, _COVER_CACHE.values()))
+
+
+def clear_cover_cache() -> None:
+    with _COVER_CACHE_LOCK:
+        _COVER_CACHE.clear()
 
 
 def _cache_cover(url, data):
@@ -590,9 +611,9 @@ def _open_api_json(opener, url: str, headers: dict[str, str] | None = None, *, a
         return data
     if code != 0:
         if code in (-352, -412):
-            raise BilibiliError(SEARCH_BLOCKED_MESSAGE)
-        if code == -429:
-            raise BilibiliError(SEARCH_RATE_LIMIT_MESSAGE)
+            raise BilibiliError(SEARCH_BLOCKED_MESSAGE, code=code)
+        if code in (-429, -509, -799):
+            raise BilibiliError(SEARCH_RATE_LIMIT_MESSAGE, code=code)
         raise BilibiliError(payload.get("message") or f"B 站返回错误码 {code}")
     return data
 

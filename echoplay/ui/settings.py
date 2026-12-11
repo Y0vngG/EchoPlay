@@ -8,8 +8,8 @@ import logging
 import subprocess
 import sys
 
-from PySide6.QtCore import QIODevice, QSaveFile, QSize, Qt
-from PySide6.QtGui import QGuiApplication, QIcon, QImageReader, QKeySequence, QShortcut
+from PySide6.QtCore import QIODevice, QRect, QSaveFile, QSize, Qt, QTimer
+from PySide6.QtGui import QGuiApplication, QIcon, QImageReader, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -21,12 +21,17 @@ from PySide6.QtWidgets import (
     QLayout,
     QMessageBox,
     QSizePolicy,
+    QSlider,
     QStackedWidget,
+    QStyle,
+    QStyleOptionSlider,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from echoplay.services.bilibili import clear_cover_cache, cover_cache_bytes
+from echoplay.services.library_transfer import ARCHIVE_SUFFIX, export_library
 from echoplay.services.stream_quality import STREAM_QUALITIES, DEFAULT_STREAM_QUALITY
 from echoplay.ui.global_shortcuts import WindowsGlobalShortcuts
 from echoplay.services.taskbar import set_taskbar_identity
@@ -42,10 +47,54 @@ from echoplay.ui.widgets import (
     SettingsOptionTile, ShortcutEditor, SmoothScrollArea,
 )
 from echoplay.version import VERSION
+from echoplay.ui.workers import Worker
 
 
 _SETTINGS_TILE_WIDTH = 112
 _SETTINGS_TILE_HEIGHT = 104
+_CACHE_MB = 1_000_000
+_CACHE_LIMITS = (0, 8, 16, 32, 48)
+
+
+class _CacheLimitControl(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.labels = tuple(f"{limit} MB" if limit else "关闭" for limit in _CACHE_LIMITS)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setAccessibleName("自动清理缓存阈值")
+        self.slider.setRange(0, len(self.labels) - 1)
+        self.slider.setPageStep(1)
+        self.slider.valueChanged.connect(self.update)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 0, 28, 26)
+        layout.addWidget(self.slider)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        slider = self.slider
+        option = QStyleOptionSlider()
+        slider.initStyleOption(option)
+        control = QStyle.ComplexControl.CC_Slider
+        groove = slider.style().subControlRect(control, option, QStyle.SubControl.SC_SliderGroove, slider)
+        tick_top = slider.y() + groove.bottom() + 7
+        text_top = tick_top + 6
+        painter = QPainter(self)
+        font = painter.font()
+        palette = self.palette()
+        for index, label in enumerate(self.labels):
+            option.sliderPosition = index
+            handle = slider.style().subControlRect(control, option, QStyle.SubControl.SC_SliderHandle, slider)
+            x = slider.x() + handle.center().x()
+            selected = index == slider.value()
+            painter.setPen((palette.highlight() if selected else palette.placeholderText()).color())
+            painter.drawLine(x, tick_top, x, tick_top + 3)
+            font.setBold(selected)
+            painter.setFont(font)
+            painter.setPen((palette.windowText() if selected else palette.placeholderText()).color())
+            width = painter.fontMetrics().horizontalAdvance(label) + 4
+            painter.drawText(QRect(x - width // 2, text_top, width, painter.fontMetrics().height()),
+                             Qt.AlignmentFlag.AlignCenter, label)
+        painter.end()
 
 
 class SettingsMixin:
@@ -121,6 +170,10 @@ class SettingsMixin:
         settings_content_layout.addWidget(self._make_settings_separator())
         settings_content_layout.addWidget(self._make_skin_section())
         settings_content_layout.addWidget(self._make_settings_separator())
+        settings_content_layout.addWidget(self._make_export_section())
+        settings_content_layout.addWidget(self._make_settings_separator())
+        settings_content_layout.addWidget(self._make_cache_section())
+        settings_content_layout.addWidget(self._make_settings_separator())
         settings_content_layout.addWidget(self._make_version_section())
         settings_content_layout.addStretch(1)
 
@@ -182,6 +235,15 @@ class SettingsMixin:
         place(self.settings_skin_description, row + 1)
         for index, button in enumerate(self.skin_buttons.values()):
             place(button, row + 2, index * 3, 4, 3)
+        row += 6
+        heading("信息导出", row)
+        place(self.settings_export_description, row + 1, 0, 1, 9)
+        place(self.settings_export_button, row + 1, 9, 1, 3)
+        heading("清除软件缓存", row + 2)
+        place(self.settings_cache_size, row + 3, 0, 1, 9)
+        place(self.settings_cache_clear, row + 3, 9, 1, 3)
+        place(self.settings_cache_auto_label, row + 4, 0, 2, 4)
+        place(self.settings_cache_limit_control, row + 4, 4, 2, 8)
         heading("版本说明", row + 6)
         place(self.settings_version_description, row + 7)
 
@@ -235,19 +297,143 @@ class SettingsMixin:
             self._position_taskbar_icon_tiles()
 
     def _make_version_section(self) -> QWidget:
+        section, layout = self._make_management_section("版本说明")
+        description = SettingsDetailLabel(f"当前软件版本：{VERSION}")
+        self.settings_version_description = description
+        description.setObjectName("settingsDescription")
+        layout.addWidget(description)
+        return section
+
+    @staticmethod
+    def _make_management_section(text):
         section = QWidget()
         section.setObjectName("settingsSection")
         layout = QVBoxLayout(section)
         layout.setContentsMargins(0, 12, 0, 12)
         layout.setSpacing(10)
-        title = QLabel("版本说明")
+        title = QLabel(text)
         title.setObjectName("settingsSectionTitle")
-        description = SettingsDetailLabel(f"当前软件版本：{VERSION}")
-        self.settings_version_description = description
-        description.setObjectName("settingsDescription")
         layout.addWidget(title)
-        layout.addWidget(description)
+        return section, layout
+
+    def _make_export_section(self):
+        section, layout = self._make_management_section("信息导出")
+        self.settings_export_description = SettingsDetailLabel("导出歌单、收藏、歌曲链接、自定义名称、订阅和历史记录。")
+        self.settings_export_description.setObjectName("settingsDescription")
+        self.settings_export_button = OutlinedPushButton("导出资料")
+        self.settings_export_button.setObjectName("settingsManagementAction")
+        self.settings_export_button.clicked.connect(self._export_library_data)
+        row = QHBoxLayout()
+        row.addWidget(self.settings_export_description, 1)
+        row.addWidget(self.settings_export_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(row)
         return section
+
+    def _export_library_data(self):
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "导出 EchoPlay 资料", f"EchoPlay{ARCHIVE_SUFFIX}", f"EchoPlay 资料 (*{ARCHIVE_SUFFIX})",
+        )
+        if not filename:
+            return
+        path = Path(filename)
+        if not path.name.lower().endswith(ARCHIVE_SUFFIX):
+            path = path.with_name(f"{path.name}{ARCHIVE_SUFFIX}")
+            if path.exists() and QMessageBox.question(
+                self, "替换已有导出", f"是否替换「{path.name}」？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+        self.settings_export_button.setEnabled(False)
+
+        def finished(_worker):
+            self.settings_export_button.setEnabled(True)
+
+        worker = Worker(export_library, self.store, path)
+        worker.signals.succeeded.connect(
+            lambda _: self._notify_library_change("资料已导出。"), Qt.ConnectionType.QueuedConnection,
+        )
+        worker.signals.failed.connect(
+            lambda message: QMessageBox.warning(self, "导出失败", message), Qt.ConnectionType.QueuedConnection,
+        )
+        worker.signals.finished.connect(finished, Qt.ConnectionType.QueuedConnection)
+        self._start_worker(worker)
+
+    def _make_cache_section(self):
+        section, layout = self._make_management_section("清除软件缓存")
+        self.settings_cache_size = SettingsDetailLabel("可清理缓存  0.00 MB")
+        self.settings_cache_size.setToolTip("清理封面、头像和待播预取，保留设置、收藏及断点续播。")
+        self.settings_cache_size.setObjectName("settingsDescription")
+        self.settings_cache_clear = OutlinedPushButton("清理")
+        self.settings_cache_clear.setObjectName("settingsManagementAction")
+        self.settings_cache_clear.clicked.connect(self._clear_reusable_caches)
+        size_row = QHBoxLayout()
+        size_row.addWidget(self.settings_cache_size, 1)
+        size_row.addWidget(self.settings_cache_clear, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(size_row)
+
+        self.settings_cache_auto_label = QLabel("达到设定大小时自动清理")
+        self.settings_cache_limit_control = _CacheLimitControl()
+        self.settings_cache_limit = self.settings_cache_limit_control.slider
+        auto_row = QHBoxLayout()
+        auto_row.addWidget(self.settings_cache_auto_label)
+        auto_row.addWidget(self.settings_cache_limit_control, 1)
+        layout.addLayout(auto_row)
+
+        self._cache_monitor = QTimer(self)
+        self._cache_monitor.setInterval(3000)
+        self._cache_monitor.timeout.connect(self._update_cache_status)
+        saved = self.settings.value("cache/auto_clear_mib", 0, type=int)
+        self.settings_cache_limit.setValue(_CACHE_LIMITS.index(saved) if saved in _CACHE_LIMITS else 0)
+        self._show_cache_limit(self.settings_cache_limit.value())
+        self.settings_cache_limit.valueChanged.connect(self._set_cache_limit)
+        return section
+
+    def _show_cache_limit(self, index):
+        text = self.settings_cache_limit_control.labels[index]
+        self.settings_cache_limit.setToolTip(text)
+        self.settings_cache_limit.setAccessibleDescription(text)
+
+    def _set_cache_limit(self, index):
+        self.settings.setValue("cache/auto_clear_mib", _CACHE_LIMITS[index])
+        self._show_cache_limit(index)
+        self._sync_cache_monitor()
+
+    def _sync_cache_monitor(self, *_):
+        if self.page_stack.currentWidget() is self.settings_tab or self.settings_cache_limit.value():
+            self._update_cache_status()
+            if not self._cache_monitor.isActive():
+                self._cache_monitor.start()
+        else:
+            self._cache_monitor.stop()
+
+    def _reusable_cache_bytes(self):
+        next_audio = self._next_audio_prefetch.peek() if self._next_audio_prefetch is not None else None
+        avatar_bytes = sum(image.width() * image.height() * image.depth() // 8
+                           for image in self._subscription_avatars.values())
+        return (cover_cache_bytes() + self.library_items.cover_cache_bytes() + avatar_bytes
+                + (len(next_audio[1]) if next_audio is not None else 0))
+
+    def _update_cache_status(self):
+        size = self._reusable_cache_bytes()
+        limit = _CACHE_LIMITS[self.settings_cache_limit.value()] * _CACHE_MB
+        if limit and size >= limit:
+            self._clear_reusable_caches()
+        else:
+            self._show_cache_size(size)
+
+    def _show_cache_size(self, size):
+        size_text = "<0.01 MB" if 0 < size < 10_000 else f"{size / _CACHE_MB:.2f} MB"
+        self.settings_cache_size.setText(f"可清理缓存  {size_text}")
+
+    def _clear_reusable_caches(self):
+        clear_cover_cache()
+        self.library_items.clear_cover_cache()
+        self._subscription_avatars.clear()
+        if self._next_audio_prefetch is not None:
+            self._next_audio_prefetch.cancel()
+        self._clear_preloaded_audio()
+        self._show_cache_size(self._reusable_cache_bytes())
 
     def _make_quality_section(self) -> QWidget:
         section = QWidget()

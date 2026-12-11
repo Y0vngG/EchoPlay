@@ -268,61 +268,30 @@ class LibraryStore:
         self.add_tracks([track])
 
     def add_tracks(self, tracks: list[Track], *, restore_pages: bool = False,
-                   playlist_id: int | None = None) -> None:
+                   playlist_id: int | None = None, new_playlist_name: str | None = None,
+                   rename_imported_tracks: bool = False, preserve_existing: bool = False) -> int | None:
         with self._connect() as connection:
+            if new_playlist_name is not None:
+                playlist_id = connection.execute(
+                    "INSERT INTO playlists (name) VALUES (?)", (new_playlist_name,)
+                ).lastrowid
             if restore_pages:
                 connection.execute(
                     "DELETE FROM removed_library_pages WHERE bvid = ?", (tracks[0].bvid,)
                 )
-            connection.executemany(
-                """INSERT INTO library (
-                       bvid, page_number, title, part_title, video_title, author, duration,
-                       cover_url, page_url, is_standalone, is_video_title_renamed,
-                       is_part_title_renamed, artist, uploader_id
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(bvid, page_number, is_standalone) DO UPDATE SET
-                       title=CASE
-                           WHEN library.is_part_title_renamed = 1
-                                THEN library.title
-                           ELSE excluded.title
-                       END,
-                       part_title=CASE
-                           WHEN library.is_part_title_renamed = 0
-                                AND excluded.part_title != '' THEN excluded.part_title
-                           ELSE library.part_title
-                       END,
-                       video_title=CASE
-                           WHEN library.is_video_title_renamed = 0
-                                AND excluded.video_title != '' THEN excluded.video_title
-                           ELSE library.video_title
-                       END,
-                       is_video_title_renamed=MAX(
-                           library.is_video_title_renamed,
-                           excluded.is_video_title_renamed
-                       ),
-                       is_part_title_renamed=MAX(
-                           library.is_part_title_renamed,
-                           excluded.is_part_title_renamed
-                       ),
-                       author=excluded.author,
-                       artist=COALESCE(excluded.artist, library.artist),
-                       uploader_id=COALESCE(excluded.uploader_id, library.uploader_id),
-                       duration=excluded.duration, cover_url=excluded.cover_url,
-                       page_url=excluded.page_url""",
-                (
-                    (
-                        track.bvid, track.page_number, track.title, track.part_title,
-                        track.video_title, track.author, track.duration, track.cover_url,
-                        track.page_url,
-                        int(track.is_standalone),
-                        int(track.is_video_title_renamed),
-                        int(track.is_part_title_renamed),
-                        track.artist,
-                        track.uploader_id,
-                    )
-                    for track in tracks
-                ),
-            )
+            self._write_tracks(connection, tracks, preserve_existing=preserve_existing or new_playlist_name is not None)
+            if rename_imported_tracks:
+                connection.executemany(
+                    """UPDATE library
+                       SET title = ?, artist = COALESCE(?, artist), is_part_title_renamed = 1,
+                           part_title = CASE WHEN part_title = '' THEN '' ELSE ? END,
+                           video_title = CASE WHEN ? THEN ? ELSE video_title END,
+                           is_video_title_renamed = MAX(is_video_title_renamed, ?)
+                       WHERE bvid = ? AND page_number = ? AND is_standalone = ?""",
+                    ((track.title, track.artist, track.title,
+                      track.is_video_title_renamed, track.title, track.is_video_title_renamed, *track.playlist_id)
+                     for track in tracks if track.is_part_title_renamed),
+                )
             if restore_pages and len(tracks) > 1:
                 included = {track.page_number for track in tracks if not track.is_standalone}
                 standalone = connection.execute(
@@ -332,6 +301,77 @@ class LibraryStore:
                 self._merge_standalone_pages(connection, [(bvid, page) for bvid, page in standalone if page in included])
             if playlist_id is not None:
                 self._insert_playlist_tracks(connection, playlist_id, tracks)
+        return playlist_id if new_playlist_name is not None else None
+
+    def import_favorite_playlists(self, playlists: list[tuple[str, list[Track]]], *, favorites: bool = False) -> list[int]:
+        table = "favorite_folders" if favorites else "playlists"
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            playlist_ids = []
+            for name, tracks in playlists:
+                connection.execute(f"INSERT INTO {table} (name) VALUES (?) ON CONFLICT(name) DO NOTHING", (name,))
+                playlist_id = connection.execute(f"SELECT id FROM {table} WHERE name = ?", (name,)).fetchone()[0]
+                if favorites:
+                    self._write_favorites(connection, tracks, playlist_id)
+                else:
+                    self._write_tracks(connection, tracks, preserve_existing=True)
+                    self._insert_playlist_tracks(connection, playlist_id, tracks)
+                playlist_ids.append(playlist_id)
+        return playlist_ids
+
+    @staticmethod
+    def _write_tracks(connection: sqlite3.Connection, tracks: list[Track], *, preserve_existing: bool):
+        connection.executemany(
+            """INSERT INTO library (
+                   bvid, page_number, title, part_title, video_title, author, duration,
+                   cover_url, page_url, is_standalone, is_video_title_renamed,
+                   is_part_title_renamed, artist, uploader_id
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(bvid, page_number, is_standalone) DO UPDATE SET
+                   title=CASE
+                       WHEN library.is_part_title_renamed = 1
+                            THEN library.title
+                       ELSE excluded.title
+                   END,
+                   part_title=CASE
+                       WHEN library.is_part_title_renamed = 0
+                            AND excluded.part_title != '' THEN excluded.part_title
+                       ELSE library.part_title
+                   END,
+                   video_title=CASE
+                       WHEN library.is_video_title_renamed = 0
+                            AND excluded.video_title != '' THEN excluded.video_title
+                       ELSE library.video_title
+                   END,
+                   is_video_title_renamed=MAX(
+                       library.is_video_title_renamed,
+                       excluded.is_video_title_renamed
+                   ),
+                   is_part_title_renamed=MAX(
+                       library.is_part_title_renamed,
+                       excluded.is_part_title_renamed
+                   ),
+                   author=excluded.author,
+                   artist=COALESCE(excluded.artist, library.artist),
+                   uploader_id=COALESCE(excluded.uploader_id, library.uploader_id),
+                   duration=excluded.duration, cover_url=excluded.cover_url,
+                   page_url=excluded.page_url
+               WHERE ?""",
+            (
+                (
+                    track.bvid, track.page_number, track.title, track.part_title,
+                    track.video_title, track.author, track.duration, track.cover_url,
+                    track.page_url,
+                    int(track.is_standalone),
+                    int(track.is_video_title_renamed),
+                    int(track.is_part_title_renamed),
+                    track.artist,
+                    track.uploader_id,
+                    not preserve_existing,
+                )
+                for track in tracks
+            ),
+        )
 
     @staticmethod
     def _merge_standalone_pages(connection: sqlite3.Connection, keys: list[tuple[str, int]]) -> None:
@@ -519,7 +559,7 @@ class LibraryStore:
             ).fetchone()
         return row is not None
 
-    def create_playlist(self, name: str, *, favorites: bool = False) -> int:
+    def create_playlist(self, name: str, *, favorites: bool = False, favorite_tracks: list[Track] | None = None) -> int:
         name = name.strip()
         if not name:
             raise ValueError("收藏夹名称不能为空。" if favorites else "歌单名称不能为空。")
@@ -528,7 +568,10 @@ class LibraryStore:
             cursor = connection.execute(
                 f"INSERT INTO {table} (name) VALUES (?)", (name,)
             )
-            return int(cursor.lastrowid)
+            playlist_id = int(cursor.lastrowid)
+            if favorites and favorite_tracks:
+                self._write_favorites(connection, favorite_tracks, playlist_id)
+            return playlist_id
 
     def list_playlists(self, *, favorites: bool = False) -> list[tuple[int, str]]:
         table = "favorite_folders" if favorites else "playlists"
@@ -555,19 +598,26 @@ class LibraryStore:
             connection.execute(f"DELETE FROM {table} WHERE id = ?", (playlist_id,))
 
     def add_favorite(self, track: Track, folder_id: int | None = None) -> bool:
+        return bool(self.add_favorites([track], folder_id))
+
+    def add_favorites(self, tracks: list[Track], folder_id: int | None = None) -> int:
         with self._connect() as connection:
-            cursor = connection.execute(
-                """INSERT INTO favorites (bvid, page_number, is_standalone, payload)
+            return self._write_favorites(connection, tracks, folder_id)
+
+    @staticmethod
+    def _write_favorites(connection: sqlite3.Connection, tracks: list[Track], folder_id: int | None) -> int:
+        cursor = connection.executemany(
+            """INSERT INTO favorites (bvid, page_number, is_standalone, payload)
+               VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+            ((*track.playlist_id, json.dumps(asdict(track), ensure_ascii=False)) for track in tracks),
+        )
+        if folder_id is not None:
+            cursor = connection.executemany(
+                """INSERT INTO favorite_folder_tracks (folder_id, bvid, page_number, is_standalone)
                    VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                (*track.playlist_id, json.dumps(asdict(track), ensure_ascii=False)),
+                ((folder_id, *track.playlist_id) for track in tracks),
             )
-            if folder_id is not None:
-                cursor = connection.execute(
-                    """INSERT INTO favorite_folder_tracks (folder_id, bvid, page_number, is_standalone)
-                       VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                    (folder_id, *track.playlist_id),
-                )
-            return bool(cursor.rowcount)
+        return cursor.rowcount
 
     def get_favorite(self, track: Track) -> Track | None:
         with self._connect() as connection:

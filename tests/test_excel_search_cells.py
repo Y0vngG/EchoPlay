@@ -134,8 +134,11 @@ class ExcelSearchCellTests(unittest.TestCase):
                             self.assertFalse(window.library_playlist_list.verticalScrollBar().isVisible())
                     window._set_skin("excel")
                     window.search_nav_button.click()
-                    with patch("echoplay.ui.main_window.QInputDialog.getText",
-                               return_value=("侧栏歌单", True)):
+                    def enter_playlist_name(dialog):
+                        dialog.name_input.setText("侧栏歌单")
+                        return 1
+
+                    with patch("echoplay.ui.main_window.PlaylistCreateDialog.exec", enter_playlist_name):
                         window.add_playlist_button.click()
                     self.assertIs(window.page_stack.currentWidget(), window.library_tab)
                     self.assertEqual(window.library_playlist_list.currentItem().text(), "侧栏歌单")

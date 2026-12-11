@@ -6,6 +6,8 @@ from shiboken6 import isValid
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
+    QItemSelection,
+    QItemSelectionModel,
     QModelIndex,
     QObject,
     QPersistentModelIndex,
@@ -33,6 +35,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QKeySequenceEdit,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QToolButton,
     QStyle,
@@ -49,6 +52,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QTextEdit,
     QWidget,
     QVBoxLayout,
 )
@@ -200,6 +204,26 @@ def paint_rounded_outline(widget, corner_radius, color=None):
     painter.end()
 
 
+def paint_selection_checkbox(painter, indicator, palette, checked):
+    box = QRectF(indicator).adjusted(1, 1, -1, -1)
+    color = (palette.highlight() if checked else palette.placeholderText()).color()
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(color, 1))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRoundedRect(box, 3, 3)
+    if checked:
+        x, y = box.center().x(), box.center().y()
+        mark = QPainterPath()
+        mark.moveTo(x - 4, y)
+        mark.lineTo(x - 1, y + 3)
+        mark.lineTo(x + 4, y - 3)
+        painter.setPen(QPen(color, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                            Qt.PenJoinStyle.RoundJoin))
+        painter.drawPath(mark)
+    painter.restore()
+
+
 def _draw_rounded_outline(painter, widget, corner_radius, color, background=None):
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -310,25 +334,60 @@ class PlaylistDestinationDelegate(QStyledItemDelegate):
 
 
 class PlaylistDestinationCombo(QComboBox):
-    def __init__(self, playlists, parent=None):
+    def __init__(self, playlists, parent=None, *, default_label="全部歌曲", arrow_only=False):
         super().__init__(parent)
         self.setObjectName("playlistDestination")
+        self._arrow_only = arrow_only
         view = PlaylistDestinationOptions(self)
         self.setView(view)
         self.setItemDelegate(PlaylistDestinationDelegate(view))
         self._pointer_state = ButtonPointerState(self)
         self.installEventFilter(self._pointer_state)
-        self.addItem("全部歌曲")
+        if default_label is not None:
+            self.addItem(default_label)
         for playlist_id, name in playlists:
             self.addItem(name, playlist_id)
+        if arrow_only:
+            self.setFixedWidth(30)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setProperty("pixelOutline", True)
+            view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            view.window().installEventFilter(self)
+
+    def showPopup(self):
+        if not self._arrow_only:
+            super().showPopup()
+            return
+
+        self.view().window().setFixedWidth(self.parentWidget().width())
+        # Qt can start the combo animation before the popup's Show event.
+        effect = Qt.UIEffect.UI_AnimateCombo
+        animated = QApplication.isEffectEnabled(effect)
+        if animated:
+            QApplication.setEffectEnabled(effect, False)
+        try:
+            super().showPopup()
+        finally:
+            if animated:
+                QApplication.setEffectEnabled(effect, True)
+
+    def eventFilter(self, watched, event):
+        if self._arrow_only and event.type() == QEvent.Type.Show and watched is self.view().window():
+            field = self.parentWidget()
+            watched.move(field.mapToGlobal(QPoint(0, field.height())))
+        return super().eventFilter(watched, event)
 
     def paintEvent(self, event):
         option = QStyleOptionComboBox()
         self.initStyleOption(option)
         painter = QStylePainter(self)
-        option.subControls &= ~QStyle.SubControl.SC_ComboBoxArrow
-        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
-        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
+        if not self._arrow_only:
+            option.subControls &= ~QStyle.SubControl.SC_ComboBoxArrow
+            painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
+            if self.currentIndex() < 0 and self.placeholderText():
+                option.currentText = self.placeholderText()
+                option.palette.setColor(QPalette.ColorRole.ButtonText, option.palette.placeholderText().color())
+            painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
 
         x = self.width() - 15
         y = self.height() / 2
@@ -337,7 +396,10 @@ class PlaylistDestinationCombo(QComboBox):
         chevron.lineTo(x, y + 2)
         chevron.lineTo(x + 4, y - 2)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(option.palette.placeholderText().color(), 1.5,
+        arrow_color = option.palette.placeholderText().color()
+        if self._arrow_only and self.isEnabled() and (self.hasFocus() or self.property("pointerHover")):
+            arrow_color = option.palette.highlight().color()
+        painter.setPen(QPen(arrow_color, 1.5,
                             Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.drawPath(chevron)
         painter.end()
@@ -450,17 +512,71 @@ class _DialogControlOutline(QWidget):
                                       QColor(window._outline_colors[role]))
 
 
-class DialogControlOutlines(QObject):
-    """Use the snapped outline for bordered controls inside Qt dialogs."""
+class ControlAppearance(QObject):
+    """Keep text cursors and dialog outlines consistent across skins."""
+
+    _cursor_entry_events = frozenset((
+        QEvent.Type.Enter, QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+    ))
+    _cursor_events = _cursor_entry_events | {
+        QEvent.Type.Show, QEvent.Type.EnabledChange, QEvent.Type.ReadOnlyChange, QEvent.Type.CursorChange,
+    }
+
+    def _update_text_cursor(self, widget, *, reapply=False):
+        editor, target = text_input_surface(widget)
+        if editor is None:
+            return
+
+        editable = editor.isEnabled() and not editor.isReadOnly()
+        shape = Qt.CursorShape.IBeamCursor if editable else Qt.CursorShape.ArrowCursor
+        if reapply or target.cursor().shape() != shape:
+            target.setCursor(shape)
 
     def eventFilter(self, watched, event):
-        if (event.type() == QEvent.Type.Show and isinstance(watched, QDialog)
+        kind = event.type()
+        if kind in self._cursor_events:
+            self._update_text_cursor(watched, reapply=kind in self._cursor_entry_events)
+        if (kind == QEvent.Type.Show and isinstance(watched, QDialog)
                 and _outline_theme_window(watched) is self.parent()):
             for control in (*watched.findChildren(QPushButton), *watched.findChildren(QLineEdit),
                             *watched.findChildren(QComboBox)):
                 if not control.property("pixelOutline"):
                     _DialogControlOutline(control)
         return False
+
+
+def text_input_surface(widget):
+    if isinstance(widget, QLineEdit):
+        return widget, widget
+    if isinstance(widget, (QPlainTextEdit, QTextEdit)):
+        return widget, widget.viewport()
+    if isinstance(widget, QWidget):
+        parent = widget.parentWidget()
+        if isinstance(parent, (QPlainTextEdit, QTextEdit)) and parent.viewport() is widget:
+            return parent, widget
+    return None, None
+
+
+class PlainTextInput(QPlainTextEdit):
+    """Hide the placeholder while an input method is composing text."""
+
+    def __init__(self, placeholder, parent=None):
+        super().__init__(parent)
+        self._placeholder = placeholder
+        self.setPlaceholderText(placeholder)
+
+    def inputMethodEvent(self, event):
+        composing = bool(event.preeditString())
+        if composing and self.placeholderText():
+            self.setPlaceholderText("")
+        super().inputMethodEvent(event)
+        if not composing and not self.placeholderText():
+            self.setPlaceholderText(self._placeholder)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        if not self.placeholderText():
+            self.setPlaceholderText(self._placeholder)
 
 
 class SearchInput(QLineEdit):
@@ -1606,6 +1722,7 @@ class ExcelLibraryListWidget(SmoothScrollListWidget):
     """Draw worksheet cells exclusively in space not occupied by song rows."""
 
     menu_width = 38
+    checkbox_width = 34
     cover_size = 112
 
     active_track_id = None
@@ -1613,7 +1730,134 @@ class ExcelLibraryListWidget(SmoothScrollListWidget):
     def __init__(self, parent=None):
         super().__init__(parent, item_delegate=LibraryTrackDelegate)
         self._cover_cache: OrderedDict[str, QPixmap] = OrderedDict()
+        self.multi_select = False
+        self._selection_press = QPersistentModelIndex()
+        self._selection_button = Qt.MouseButton.NoButton
+        self._selection_pos = QPoint()
+        self._selection_dragged = False
+        self._selection_scroll = QTimer(self)
+        self._selection_scroll.setInterval(40)
+        self._selection_scroll.timeout.connect(self._scroll_selection_drag)
         self.setUniformItemSizes(True)
+
+    def set_multi_select(self, enabled):
+        self.multi_select = enabled
+        self._stop_selection_drag()
+        if not enabled:
+            self.clearSelection()
+        self.viewport().update()
+
+    def mousePressEvent(self, event):
+        if self.multi_select and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            if self._selection_button == Qt.MouseButton.NoButton:
+                self._selection_pos = event.position().toPoint()
+                self._selection_press = QPersistentModelIndex(self.indexAt(self._selection_pos))
+                self._selection_button = event.button()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self.multi_select:
+            self.mousePressEvent(event)
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.multi_select and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            if event.button() == self._selection_button:
+                point = event.position().toPoint()
+                self._move_selection_drag(point)
+                index = self.indexAt(point)
+                if not self._selection_dragged and index.isValid() and index == self._selection_press:
+                    item = self.item(index.row())
+                    item.setSelected(not item.isSelected())
+                self._stop_selection_drag()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.multi_select and self._selection_button != Qt.MouseButton.NoButton:
+            if event.buttons() & self._selection_button:
+                self._move_selection_drag(event.position().toPoint())
+                event.accept()
+                return
+            self._stop_selection_drag()
+        super().mouseMoveEvent(event)
+
+    def hideEvent(self, event):
+        self._stop_selection_drag()
+        super().hideEvent(event)
+
+    def _stop_selection_drag(self):
+        self._selection_scroll.stop()
+        self._selection_button = Qt.MouseButton.NoButton
+        self._selection_dragged = False
+        self._selection_press = QPersistentModelIndex()
+
+    def _move_selection_drag(self, point):
+        if not self._selection_dragged:
+            index = self.indexAt(point)
+            if ((point - self._selection_pos).manhattanLength() < QApplication.startDragDistance()
+                    and (not index.isValid() or index == self._selection_press)):
+                return
+            self._selection_dragged = True
+        self._select_dragged_rows(self._selection_pos, point)
+        self._selection_pos = point
+        if self._selection_scroll_step():
+            if not self._selection_scroll.isActive():
+                self._selection_scroll.start()
+        else:
+            self._selection_scroll.stop()
+
+    def _select_dragged_rows(self, start, end):
+        viewport = self.viewport().rect()
+        left, right = viewport.left(), viewport.right()
+        if max(start.x(), end.x()) < left or min(start.x(), end.x()) > right:
+            return
+        start_y, end_y = start.y(), end.y()
+        if start.x() != end.x():
+            slope = (end_y - start_y) / (end.x() - start.x())
+            start_y += slope * (max(left, min(right, start.x())) - start.x())
+            end_y += slope * (max(left, min(right, end.x())) - end.x())
+        top_y, bottom_y = sorted((round(start_y), round(end_y)))
+        top_y = max(top_y, viewport.top())
+        bottom_y = min(bottom_y, viewport.bottom())
+        if top_y > bottom_y:
+            return
+        x = viewport.center().x()
+        first = self.indexAt(QPoint(x, top_y))
+        if first.isValid():
+            last = self.indexAt(QPoint(x, bottom_y))
+            if not last.isValid():
+                last = self.model().index(self.count() - 1, 0)
+            self.selectionModel().select(QItemSelection(first, last), QItemSelectionModel.SelectionFlag.Select)
+
+    def _selection_scroll_step(self):
+        viewport = self.viewport().rect()
+        point = self._selection_pos
+        if not viewport.left() <= point.x() <= viewport.right():
+            return 0
+        edge = min(18, viewport.height() // 3)
+        if point.y() < viewport.top() + edge:
+            return -ExcelSheetStack.cell_height
+        if point.y() > viewport.bottom() - edge:
+            return ExcelSheetStack.cell_height
+        return 0
+
+    def _scroll_selection_drag(self):
+        step = self._selection_scroll_step()
+        scrollbar = self.verticalScrollBar()
+        old_value = scrollbar.value()
+        scrollbar.setValue(old_value + step)
+        moved = scrollbar.value() - old_value
+        if moved:
+            point = self._selection_pos
+            edge = QPoint(point.x(), max(0, min(self.viewport().height() - 1, point.y())))
+            self._select_dragged_rows(edge - QPoint(0, moved), edge)
+        else:
+            self._selection_scroll.stop()
 
     def set_active_track(self, track_id):
         if track_id != self.active_track_id:
@@ -1621,14 +1865,23 @@ class ExcelLibraryListWidget(SmoothScrollListWidget):
             self.viewport().update()
 
     def uploader_at(self, position):
+        if self.multi_select:
+            return None
         item = self.itemAt(position)
         if item is not None:
             rect = self.visualItemRect(item)
             column = (_worksheet_library_metadata(rect)[1] if self.property("excelCells")
                       else _library_columns(rect)[2])
             if column.contains(position):
-                return item.data(Qt.ItemDataRole.UserRole)
+                track = item.data(Qt.ItemDataRole.UserRole)
+                return track if track is not None and not track.is_local else None
         return None
+
+    def row_content_rect(self, rect):
+        return rect.adjusted(self.checkbox_width, 0, 0, 0) if self.multi_select else rect
+
+    def player_columns(self, rect):
+        return _library_columns(self.row_content_rect(rect), menu_width=0 if self.multi_select else self.menu_width)
 
     def cover_pixmap(self, bvid: str):
         image = self._cover_cache.get(bvid)
@@ -1641,6 +1894,13 @@ class ExcelLibraryListWidget(SmoothScrollListWidget):
         self._cover_cache.move_to_end(bvid)
         if len(self._cover_cache) > 256:
             self._cover_cache.popitem(last=False)
+
+    def cover_cache_bytes(self) -> int:
+        return sum(image.width() * image.height() * image.depth() // 8 for image in self._cover_cache.values())
+
+    def clear_cover_cache(self):
+        self._cover_cache.clear()
+        self.viewport().update()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -1668,9 +1928,9 @@ class ExcelLibraryListWidget(SmoothScrollListWidget):
         painter.end()
 
 
-def _library_columns(rect: QRect):
+def _library_columns(rect: QRect, *, menu_width=ExcelLibraryListWidget.menu_width):
     left = rect.left() + 66
-    right = rect.right() - ExcelLibraryListWidget.menu_width
+    right = rect.right() - menu_width
     duration = right - 62
     space = max(0, duration - left)
     artist = left + space * 52 // 100
@@ -1710,7 +1970,7 @@ class LibraryColumnHeader(QWidget):
         painter.drawLine(viewport.left(), self.height() - 1, viewport.right(), self.height() - 1)
         painter.setPen(palette.placeholderText().color())
         rect = QRect(viewport.left(), 0, viewport.width(), self.height())
-        for label, column in zip(("标题", "歌手", "UP", "时长"), _library_columns(rect)):
+        for label, column in zip(("标题", "歌手", "UP", "时长"), self.listing.player_columns(rect)):
             align = Qt.AlignmentFlag.AlignRight if label == "时长" else Qt.AlignmentFlag.AlignLeft
             painter.drawText(column, align | Qt.AlignmentFlag.AlignVCenter, label)
         painter.end()
@@ -1728,9 +1988,10 @@ class LibraryTrackDelegate(QStyledItemDelegate):
         rect = option.rect
         palette = option.palette
         hovered = listing.row_highlighted(index)
+        checked = listing.multi_select and listing.selectionModel().isSelected(index)
         excel = listing.property("excelCells")
         if not excel:
-            self._paint_player_row(painter, option, track, hovered)
+            self._paint_player_row(painter, option, track, hovered, checked)
             return
 
         painter.save()
@@ -1746,9 +2007,10 @@ class LibraryTrackDelegate(QStyledItemDelegate):
             indicator = QRect(rect.left() + 1, rect.top() + (rect.height() - 48) // 2, 3, 48)
             painter.fillRect(indicator, palette.highlight())
 
+        content = listing.row_content_rect(rect)
         line_height = ExcelSheetStack.cell_height
-        text_rect = QRect(rect.left() + 4, rect.top() + (rect.height() - 2 * line_height) // 2,
-                          max(0, rect.width() - 5), line_height)
+        text_rect = QRect(content.left() + 4, rect.top() + (rect.height() - 2 * line_height) // 2,
+                          max(0, content.width() - 5), line_height)
         title_font = QFont(option.font)
         title_font.setWeight(QFont.Weight.DemiBold)
         alignment = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -1757,18 +2019,26 @@ class LibraryTrackDelegate(QStyledItemDelegate):
         painter.drawText(text_rect, alignment, QFontMetrics(title_font).elidedText(
             track.title, Qt.TextElideMode.ElideRight, text_rect.width(),
         ))
-        self._paint_metadata(painter, option, track, _worksheet_library_metadata(rect))
+        self._paint_metadata(painter, option, track, _worksheet_library_metadata(content))
+        if listing.multi_select:
+            self._paint_checkbox(painter, rect, palette, checked)
         painter.restore()
+
+    def _paint_checkbox(self, painter, rect, palette, checked):
+        x = rect.left() + self.parent().checkbox_width // 2
+        indicator = QRect(x - 8, rect.center().y() - 8, 16, 16)
+        paint_selection_checkbox(painter, indicator, palette, checked)
 
     def _paint_metadata(self, painter, option, track, columns):
         painter.setFont(option.font)
         painter.setPen(option.palette.placeholderText().color())
         positions = (Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignRight)
-        for text, column, align in zip((track.display_artist, track.author or "未知", track.duration), columns, positions):
+        uploader = "—" if track.is_local else track.author or "未知"
+        for text, column, align in zip((track.display_artist, uploader, track.duration), columns, positions):
             elided = option.fontMetrics.elidedText(text, Qt.TextElideMode.ElideRight, column.width())
             painter.drawText(column, align | Qt.AlignmentFlag.AlignVCenter, elided)
 
-    def _paint_player_row(self, painter, option, track, hovered):
+    def _paint_player_row(self, painter, option, track, hovered, checked):
         listing = self.parent()
         rect = option.rect
         palette = option.palette
@@ -1784,7 +2054,7 @@ class LibraryTrackDelegate(QStyledItemDelegate):
         if active:
             painter.fillRect(QRect(rect.left(), rect.top() + 1, 3, rect.height() - 2), palette.highlight())
 
-        cover = QRect(rect.left() + 15, rect.center().y() - 18, 36, 36)
+        cover = QRect(listing.row_content_rect(rect).left() + 15, rect.center().y() - 18, 36, 36)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         path = QPainterPath()
         path.addRoundedRect(QRectF(cover), 4, 4)
@@ -1803,17 +2073,20 @@ class LibraryTrackDelegate(QStyledItemDelegate):
 
         title_font = QFont(option.font)
         title_font.setWeight(QFont.Weight.DemiBold)
-        title, *metadata = _library_columns(rect)
+        title, *metadata = listing.player_columns(rect)
         painter.setFont(title_font)
         painter.setPen(palette.text().color())
         elided = QFontMetrics(title_font).elidedText(track.title, Qt.TextElideMode.ElideRight, title.width())
         painter.drawText(title, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
         self._paint_metadata(painter, option, track, metadata)
-        menu = QRect(rect.right() - listing.menu_width + 1, rect.top(), listing.menu_width, rect.height())
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(palette.placeholderText())
-        for offset in (-5, 0, 5):
-            painter.drawEllipse(menu.center() + QPoint(offset, 0), 1, 1)
+        if listing.multi_select:
+            self._paint_checkbox(painter, rect, palette, checked)
+        else:
+            menu = QRect(rect.right() - listing.menu_width + 1, rect.top(), listing.menu_width, rect.height())
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(palette.placeholderText())
+            for offset in (-5, 0, 5):
+                painter.drawEllipse(menu.center() + QPoint(offset, 0), 1, 1)
         painter.restore()
 
 
