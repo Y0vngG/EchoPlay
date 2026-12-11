@@ -7,14 +7,15 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QSettings, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QEvent, QPoint, QSettings, Qt
+from PySide6.QtGui import QColor, QHelpEvent
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFrame
+from PySide6.QtWidgets import QApplication, QFrame, QStyle, QStyleOptionSlider, QToolTip
 
-from echoplay.models import Track
+from echoplay.models import Track, VideoChapter
 from echoplay.services.bilibili import fetch_video_pages
+from echoplay.services.playback import fetch_video_chapters
 from echoplay.storage import LibraryStore
 from echoplay.ui.main_window import MainWindow
 
@@ -81,6 +82,66 @@ class PlaybackQueueTests(unittest.TestCase):
     def finish_current_track(self):
         self.window.pending_play_id = None
         self.window._on_media_status_changed(QMediaPlayer.MediaStatus.EndOfMedia)
+
+    def test_playback_chapters_ignore_another_part_and_reuse_cached_metadata(self):
+        window = self.window
+        track = self.songs[0]
+        window._load_playback_chapters(track, 11)
+        first_worker = self.start_worker.call_args.args[0]
+        window._load_playback_chapters(replace(track, page_number=2), 22)
+        second_worker = self.start_worker.call_args.args[0]
+        self.assertIs(second_worker.function, fetch_video_chapters)
+        self.assertEqual(second_worker.args[1], 22)
+        first = (VideoChapter(0, 50000, "Part 1"),)
+        second = (VideoChapter(0, 120000, "Part 2"),)
+        first_worker.signals.succeeded.emit(first)
+        first_worker.signals.finished.emit(first_worker)
+        self.app.processEvents()
+        self.assertEqual(window.progress_slider._chapters, ())
+        second_worker.signals.succeeded.emit(second)
+        self.app.processEvents()
+        self.assertEqual(window.progress_slider._chapters, second)
+        window.stop_playback()
+        self.assertEqual(window.progress_slider._chapters, ())
+        self.start_worker.reset_mock()
+        window._load_playback_chapters(track, 11)
+        self.assertEqual(window.progress_slider._chapters, first)
+        self.start_worker.assert_not_called()
+
+    def test_chapter_slider_draws_proportional_gaps_and_shows_hover_name(self):
+        window = self.window
+        slider = window.progress_slider
+        chapters = (VideoChapter(0, 20000, "Intro"), VideoChapter(20000, 60000, "A < B"),
+                    VideoChapter(60000, 100000, "End"))
+        for skin in ("default", "excel"):
+            with self.subTest(skin=skin):
+                window._set_skin(skin)
+                slider.setEnabled(True)
+                slider.set_duration(100000)
+                slider.setValue(40)
+                slider.set_chapters(chapters)
+                self.app.processEvents()
+                option = QStyleOptionSlider()
+                slider.initStyleOption(option)
+                groove = slider.style().subControlRect(
+                    QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderGroove, slider,
+                )
+                left, right = slider._handle_center(0), slider._handle_center(100)
+                y = groove.center().y()
+                point = QPoint(round(left + 0.32 * (right - left)), y)
+                self.assertEqual(slider._chapter_at(point), chapters[1])
+                with patch.object(QToolTip, "showText") as tooltip:
+                    self.app.sendEvent(slider, QHelpEvent(QEvent.Type.ToolTip, point, slider.mapToGlobal(point)))
+                    tooltip.assert_called_once_with(slider.mapToGlobal(point), "<span>A &lt; B</span>", slider)
+                image = slider.grab().toImage()
+                scale = image.devicePixelRatio()
+                colors = window._theme_colors()
+                for fraction, color in ((0.1, "accent"), (0.5, "progress_unplayed"), (0.8, "progress_unplayed")):
+                    x = round((left + fraction * (right - left)) * scale)
+                    self.assertEqual(image.pixelColor(x, round(y * scale)), QColor(colors[color]))
+                for fraction, adjacent in ((0.2, "accent"), (0.6, "progress_unplayed")):
+                    x = round((left + fraction * (right - left)) * scale)
+                    self.assertNotEqual(image.pixelColor(x, round(y * scale)), QColor(colors[adjacent]))
 
     def test_same_button_opens_and_closes_the_queue_in_window_event_dispatch(self):
         button = self.window.playback_queue_button

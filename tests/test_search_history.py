@@ -7,7 +7,8 @@ from unittest.mock import patch
 from PySide6.QtCore import QSettings, Qt, QObject, QEvent, QPointF
 from PySide6.QtTest import QTest, QSignalSpy
 from PySide6.QtGui import QMouseEvent, QEnterEvent, QHoverEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QToolButton
+from echoplay.models import Track
 from echoplay.storage import LibraryStore
 from echoplay.ui.main_window import MainWindow
 
@@ -24,6 +25,54 @@ class VisibilityEvents(QObject):
 
 
 class SearchHistoryTests(unittest.TestCase):
+    def test_clear_all_header_clears_only_persisted_search_history(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+            QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, directory)
+            app.setOrganizationName("ClearSearchHistoryTests")
+            app.setApplicationName("SearchHistory")
+            path = Path(directory) / "library.db"
+            store = LibraryStore(path)
+            played = Track("BV1", "Song", "Artist", "01:00", "", "")
+            store.record_playback(played)
+            with patch("echoplay.ui.main_window.load_session", return_value={}), \
+                    patch.object(MainWindow, "_start_worker") as worker:
+                window = MainWindow(store)
+                try:
+                    window.page_stack.setCurrentWidget(window.search_tab)
+                    window.show()
+                    for skin in ("default", "excel"):
+                        store.record_search("First")
+                        store.record_search("Second")
+                        window._set_skin(skin)
+                        window.search_input.setText("current input")
+                        app.processEvents()
+                        QTest.mouseClick(window.search_input, Qt.MouseButton.LeftButton)
+                        app.processEvents()
+                        popup = window.search_history_popup
+                        self.assertTrue(popup.isVisible(), skin)
+                        title = popup.findChild(QLabel, "recentSearchTitle")
+                        clear = popup.findChild(QToolButton, "recentSearchClearButton")
+                        self.assertTrue(title.isVisible())
+                        self.assertEqual(title.text(), "搜索历史")
+                        self.assertEqual(clear.text(), "清除全部")
+                        self.assertGreater(clear.x(), title.x())
+                        self.assertLess(popup.header.geometry().bottom(), popup.viewport().geometry().top())
+                        self.assertIsNone(window._suggestion_popup.header)
+
+                        QTest.mouseClick(clear, Qt.MouseButton.LeftButton)
+                        app.processEvents()
+                        self.assertFalse(popup.isVisible())
+                        self.assertEqual(popup.model().rowCount(), 0)
+                        self.assertEqual(LibraryStore(path).list_search_history(), [])
+                        self.assertEqual(store.list_playback_history(), [played])
+                        self.assertEqual(window.search_input.text(), "current input")
+                        self.assertTrue(window.search_input.hasFocus())
+                        worker.assert_not_called()
+                finally:
+                    window.close()
+
     def test_ten_keywords_recency_deduplication_and_restart(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'library.db'
@@ -157,7 +206,7 @@ class SearchHistoryTests(unittest.TestCase):
                 finally:
                     window.close()
 
-    def test_hover_highlights_only_pointed_keyword_in_all_themes(self):
+    def test_history_and_suggestions_share_row_hover_in_all_themes(self):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as d:
             QSettings.setDefaultFormat(QSettings.Format.IniFormat)
@@ -180,32 +229,41 @@ class SearchHistoryTests(unittest.TestCase):
                             for _ in range(3): app.processEvents()
                             QTest.mouseClick(window.search_input, Qt.MouseButton.LeftButton)
                             for _ in range(3): app.processEvents()
-                            popup = window.search_history_popup
-                            viewport = popup.viewport()
-                            first = popup.visualRect(popup.model().index(0, 0))
-                            second = popup.visualRect(popup.model().index(1, 0))
-                            x = viewport.width() - 12
-                            before = viewport.grab().toImage()
-                            point = first.center()
-                            app.sendEvent(viewport, QEnterEvent(QPointF(point), QPointF(point),
-                                QPointF(viewport.mapToGlobal(point))))
-                            QTest.mouseMove(viewport, point)
-                            app.sendEvent(viewport, QHoverEvent(QEvent.Type.HoverMove,
-                                QPointF(point), QPointF(viewport.mapToGlobal(point)), QPointF(-1, -1)))
-                            app.processEvents()
-                            after = viewport.grab().toImage()
-                            self.assertNotEqual(before.pixelColor(x, first.center().y()),
-                                                after.pixelColor(x, first.center().y()), (skin, theme))
-                            self.assertEqual(before.pixelColor(x, second.center().y()),
-                                             after.pixelColor(x, second.center().y()))
-                            self.assertTrue(window.search_input.hasFocus())
-                            QTest.mouseMove(window.search_input, window.search_input.rect().center())
-                            app.sendEvent(viewport, QEvent(QEvent.Type.Leave))
-                            app.processEvents()
-                            restored = viewport.grab().toImage()
-                            self.assertEqual(before.pixelColor(x, first.center().y()),
-                                             restored.pixelColor(x, first.center().y()))
-                            popup.hide()
+                            history_hover = None
+                            for popup in (window.search_history_popup, window._suggestion_popup):
+                                if popup is window._suggestion_popup:
+                                    window._show_search_suggestions(["First", "Second", "Third"])
+                                viewport = popup.viewport()
+                                first = popup.visualRect(popup.model().index(0, 0))
+                                second = popup.visualRect(popup.model().index(1, 0))
+                                x = viewport.width() - 48
+                                before = viewport.grab().toImage()
+                                point = first.center()
+                                global_point = QPointF(viewport.mapToGlobal(point))
+                                app.sendEvent(viewport, QEnterEvent(QPointF(point), QPointF(point), global_point))
+                                QTest.mouseMove(viewport, point)
+                                app.sendEvent(viewport, QHoverEvent(
+                                    QEvent.Type.HoverMove, QPointF(point), global_point, QPointF(-1, -1),
+                                ))
+                                app.processEvents()
+                                after = viewport.grab().toImage()
+                                hover = after.pixelColor(x, point.y())
+                                self.assertNotEqual(hover, before.pixelColor(x, point.y()), (skin, theme))
+                                if popup is window.search_history_popup:
+                                    history_hover = hover
+                                else:
+                                    self.assertEqual(hover, history_hover, (skin, theme))
+                                self.assertEqual(before.pixelColor(x, second.center().y()),
+                                                 after.pixelColor(x, second.center().y()))
+                                if popup is window._suggestion_popup:
+                                    self.assertTrue(popup.delete_button.isHidden())
+                                self.assertTrue(window.search_input.hasFocus())
+                                QTest.mouseMove(window.search_input, window.search_input.rect().center())
+                                app.sendEvent(viewport, QEvent(QEvent.Type.Leave))
+                                app.processEvents()
+                                restored = viewport.grab().toImage()
+                                self.assertEqual(before.pixelColor(x, point.y()), restored.pixelColor(x, point.y()))
+                                popup.hide()
                 finally:
                     window.close()
 

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Iterator
 import sqlite3
 
-from echoplay.models import Track
+from echoplay.models import CreatorSubscription, Track
 
 
 SEARCH_HISTORY_LIMIT = 10
@@ -27,13 +27,14 @@ _LIBRARY_SCHEMA = """CREATE TABLE library (
     is_video_title_renamed INTEGER NOT NULL DEFAULT 0,
     is_part_title_renamed INTEGER NOT NULL DEFAULT 0,
     artist TEXT,
+    uploader_id INTEGER,
     PRIMARY KEY (bvid, page_number, is_standalone)
 )"""
 
 _TRACK_COLUMNS = """library.bvid, library.title, library.author, library.duration,
     library.cover_url, library.page_url, library.page_number, library.part_title,
     library.is_standalone, library.video_title, library.is_video_title_renamed,
-    library.is_part_title_renamed, library.artist"""
+    library.is_part_title_renamed, library.artist, library.uploader_id"""
 _TRACK_FILTER = """(library.title LIKE ? OR library.author LIKE ? OR library.part_title LIKE ?
     OR library.video_title LIKE ? OR library.artist LIKE ?)"""
 _ARTIST_NAME = "TRIM(COALESCE(artist, author))"
@@ -45,6 +46,7 @@ _LIBRARY_COLUMN_ADDITIONS = {
     "is_video_title_renamed": "INTEGER NOT NULL DEFAULT 0",
     "is_part_title_renamed": "INTEGER NOT NULL DEFAULT 0",
     "artist": "TEXT",
+    "uploader_id": "INTEGER",
 }
 
 
@@ -58,6 +60,7 @@ def _track_from_row(row) -> Track:
         is_video_title_renamed=bool(row[10]),
         is_part_title_renamed=bool(row[11]),
         artist=row[12],
+        uploader_id=row[13],
     )
 
 
@@ -98,6 +101,18 @@ class LibraryStore:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 keyword TEXT NOT NULL UNIQUE
             )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS creator_subscriptions (
+                uploader_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                avatar_url TEXT NOT NULL DEFAULT '',
+                followers INTEGER,
+                added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )""")
+            subscription_columns = {row[1] for row in connection.execute("PRAGMA table_info(creator_subscriptions)")}
+            if "avatar_url" not in subscription_columns:
+                connection.execute("ALTER TABLE creator_subscriptions ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
+            if "followers" not in subscription_columns:
+                connection.execute("ALTER TABLE creator_subscriptions ADD COLUMN followers INTEGER")
             connection.execute("""CREATE TABLE IF NOT EXISTS playback_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 bvid TEXT NOT NULL,
@@ -135,6 +150,28 @@ class LibraryStore:
                 """CREATE INDEX IF NOT EXISTS playlist_tracks_by_track
                    ON playlist_tracks (bvid, page_number, is_standalone)"""
             )
+            connection.execute("""CREATE TABLE IF NOT EXISTS favorite_folders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE
+            )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS favorites (
+                bvid TEXT NOT NULL,
+                page_number INTEGER NOT NULL,
+                is_standalone INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (bvid, page_number, is_standalone)
+            )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS favorite_folder_tracks (
+                folder_id INTEGER NOT NULL REFERENCES favorite_folders(id) ON DELETE CASCADE,
+                bvid TEXT NOT NULL,
+                page_number INTEGER NOT NULL,
+                is_standalone INTEGER NOT NULL,
+                PRIMARY KEY (folder_id, bvid, page_number, is_standalone),
+                FOREIGN KEY (bvid, page_number, is_standalone)
+                    REFERENCES favorites(bvid, page_number, is_standalone) ON DELETE CASCADE
+            )""")
+            connection.execute("""CREATE INDEX IF NOT EXISTS favorite_folders_by_track
+                ON favorite_folder_tracks (bvid, page_number, is_standalone)""")
             if connection.execute("PRAGMA user_version").fetchone()[0] == 0:
                 duplicate_pages = connection.execute(
                     """SELECT standalone.bvid, standalone.page_number
@@ -154,9 +191,48 @@ class LibraryStore:
             connection.execute("""DELETE FROM search_history WHERE id NOT IN
                 (SELECT id FROM search_history ORDER BY id DESC LIMIT ?)""", (SEARCH_HISTORY_LIMIT,))
 
+    def list_creator_subscriptions(self) -> list[CreatorSubscription]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT uploader_id, name, avatar_url, followers FROM creator_subscriptions "
+                "ORDER BY added_at DESC, name COLLATE NOCASE, uploader_id"
+            )
+            return [CreatorSubscription(*row) for row in rows]
+
+    def is_creator_subscribed(self, uploader_id: int) -> bool:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT 1 FROM creator_subscriptions WHERE uploader_id=?", (uploader_id,),
+            ).fetchone() is not None
+
+    def set_creator_subscription(self, creator: CreatorSubscription, subscribed: bool) -> None:
+        with self._connect() as connection:
+            if subscribed:
+                connection.execute(
+                    "INSERT INTO creator_subscriptions (uploader_id, name, avatar_url, followers) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(uploader_id) DO NOTHING",
+                    (creator.uploader_id, creator.name, creator.avatar_url, creator.followers),
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM creator_subscriptions WHERE uploader_id=?", (creator.uploader_id,),
+                )
+
+    def update_creator_subscription(self, creator: CreatorSubscription) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE creator_subscriptions SET name=COALESCE(NULLIF(?, ''), name), "
+                "avatar_url=COALESCE(NULLIF(?, ''), avatar_url), followers=COALESCE(?, followers) WHERE uploader_id=?",
+                (creator.name, creator.avatar_url, creator.followers, creator.uploader_id),
+            )
+
     def remove_search_keyword(self, keyword: str) -> None:
         with self._connect() as connection:
             connection.execute("DELETE FROM search_history WHERE keyword=?", (keyword,))
+
+    def clear_search_history(self) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM search_history")
 
     def list_search_history(self) -> list[str]:
         with self._connect() as connection:
@@ -191,7 +267,8 @@ class LibraryStore:
     def add(self, track: Track) -> None:
         self.add_tracks([track])
 
-    def add_tracks(self, tracks: list[Track], *, restore_pages: bool = False) -> None:
+    def add_tracks(self, tracks: list[Track], *, restore_pages: bool = False,
+                   playlist_id: int | None = None) -> None:
         with self._connect() as connection:
             if restore_pages:
                 connection.execute(
@@ -201,8 +278,8 @@ class LibraryStore:
                 """INSERT INTO library (
                        bvid, page_number, title, part_title, video_title, author, duration,
                        cover_url, page_url, is_standalone, is_video_title_renamed,
-                       is_part_title_renamed, artist
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       is_part_title_renamed, artist, uploader_id
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(bvid, page_number, is_standalone) DO UPDATE SET
                        title=CASE
                            WHEN library.is_part_title_renamed = 1
@@ -229,6 +306,7 @@ class LibraryStore:
                        ),
                        author=excluded.author,
                        artist=COALESCE(excluded.artist, library.artist),
+                       uploader_id=COALESCE(excluded.uploader_id, library.uploader_id),
                        duration=excluded.duration, cover_url=excluded.cover_url,
                        page_url=excluded.page_url""",
                 (
@@ -240,6 +318,7 @@ class LibraryStore:
                         int(track.is_video_title_renamed),
                         int(track.is_part_title_renamed),
                         track.artist,
+                        track.uploader_id,
                     )
                     for track in tracks
                 ),
@@ -251,6 +330,8 @@ class LibraryStore:
                     (tracks[0].bvid,),
                 )
                 self._merge_standalone_pages(connection, [(bvid, page) for bvid, page in standalone if page in included])
+            if playlist_id is not None:
+                self._insert_playlist_tracks(connection, playlist_id, tracks)
 
     @staticmethod
     def _merge_standalone_pages(connection: sqlite3.Connection, keys: list[tuple[str, int]]) -> None:
@@ -438,49 +519,129 @@ class LibraryStore:
             ).fetchone()
         return row is not None
 
-    def create_playlist(self, name: str) -> int:
+    def create_playlist(self, name: str, *, favorites: bool = False) -> int:
         name = name.strip()
         if not name:
-            raise ValueError("歌单名称不能为空。")
+            raise ValueError("收藏夹名称不能为空。" if favorites else "歌单名称不能为空。")
+        table = "favorite_folders" if favorites else "playlists"
         with self._connect() as connection:
             cursor = connection.execute(
-                "INSERT INTO playlists (name) VALUES (?)", (name,)
+                f"INSERT INTO {table} (name) VALUES (?)", (name,)
             )
             return int(cursor.lastrowid)
 
-    def list_playlists(self) -> list[tuple[int, str]]:
+    def list_playlists(self, *, favorites: bool = False) -> list[tuple[int, str]]:
+        table = "favorite_folders" if favorites else "playlists"
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT id, name FROM playlists ORDER BY id"
+                f"SELECT id, name FROM {table} ORDER BY id"
             ).fetchall()
         return [(int(playlist_id), name) for playlist_id, name in rows]
 
-    def rename_playlist(self, playlist_id: int, name: str) -> None:
+    def rename_playlist(self, playlist_id: int, name: str, *, favorites: bool = False) -> None:
         name = name.strip()
         if not name:
-            raise ValueError("歌单名称不能为空。")
+            raise ValueError("收藏夹名称不能为空。" if favorites else "歌单名称不能为空。")
+        table = "favorite_folders" if favorites else "playlists"
         with self._connect() as connection:
             connection.execute(
-                "UPDATE playlists SET name = ? WHERE id = ?",
+                f"UPDATE {table} SET name = ? WHERE id = ?",
                 (name, playlist_id),
             )
 
-    def delete_playlist(self, playlist_id: int) -> None:
+    def delete_playlist(self, playlist_id: int, *, favorites: bool = False) -> None:
+        table = "favorite_folders" if favorites else "playlists"
         with self._connect() as connection:
-            connection.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
+            connection.execute(f"DELETE FROM {table} WHERE id = ?", (playlist_id,))
+
+    def add_favorite(self, track: Track, folder_id: int | None = None) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """INSERT INTO favorites (bvid, page_number, is_standalone, payload)
+                   VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                (*track.playlist_id, json.dumps(asdict(track), ensure_ascii=False)),
+            )
+            if folder_id is not None:
+                cursor = connection.execute(
+                    """INSERT INTO favorite_folder_tracks (folder_id, bvid, page_number, is_standalone)
+                       VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                    (folder_id, *track.playlist_id),
+                )
+            return bool(cursor.rowcount)
+
+    def get_favorite(self, track: Track) -> Track | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT payload FROM favorites
+                   WHERE bvid = ? AND page_number = ? AND is_standalone = ?""",
+                track.playlist_id,
+            ).fetchone()
+        return Track(**json.loads(row[0])) if row else None
+
+    def update_favorite_page_count(self, bvid: str, page_count: int) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """UPDATE favorites SET payload = json_set(payload, '$.page_count', ?)
+                   WHERE bvid = ? AND is_standalone = 0""",
+                (page_count, bvid),
+            )
+
+    def rename_favorite(self, track: Track, title: str, *, page_count: int | None = None) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE favorites SET payload = json_set(
+                       payload, '$.video_title',
+                       COALESCE(NULLIF(json_extract(payload, '$.video_title'), ''), json_extract(payload, '$.title')),
+                       '$.title', ?,
+                       '$.page_count', COALESCE(?, json_extract(payload, '$.page_count'))
+                   ) WHERE bvid = ? AND page_number = ? AND is_standalone = ?""",
+                (title, page_count, *track.playlist_id),
+            )
+            return bool(cursor.rowcount)
+
+    def list_favorites(self, folder_id: int | None = None) -> list[Track]:
+        with self._connect() as connection:
+            if folder_id is None:
+                rows = connection.execute("SELECT payload FROM favorites").fetchall()
+            else:
+                rows = connection.execute(
+                    """SELECT payload FROM favorites JOIN favorite_folder_tracks
+                       USING (bvid, page_number, is_standalone) WHERE folder_id = ?""",
+                    (folder_id,),
+                ).fetchall()
+        return [Track(**json.loads(payload)) for (payload,) in rows]
+
+    def remove_favorites(self, tracks: list[Track], folder_id: int | None = None) -> int:
+        with self._connect() as connection:
+            if folder_id is None:
+                cursor = connection.executemany(
+                    "DELETE FROM favorites WHERE bvid = ? AND page_number = ? AND is_standalone = ?",
+                    (track.playlist_id for track in tracks),
+                )
+            else:
+                cursor = connection.executemany(
+                    """DELETE FROM favorite_folder_tracks
+                       WHERE folder_id = ? AND bvid = ? AND page_number = ? AND is_standalone = ?""",
+                    ((folder_id, *track.playlist_id) for track in tracks),
+                )
+            return cursor.rowcount
 
     def add_track_to_playlist(self, playlist_id: int, track: Track) -> bool:
         return bool(self.add_tracks_to_playlist(playlist_id, [track]))
 
     def add_tracks_to_playlist(self, playlist_id: int, tracks: list[Track]) -> int:
         with self._connect() as connection:
-            cursor = connection.executemany(
-                """INSERT OR IGNORE INTO playlist_tracks (
-                       playlist_id, bvid, page_number, is_standalone
-                   ) VALUES (?, ?, ?, ?)""",
-                ((playlist_id, *track.playlist_id) for track in tracks),
-            )
-            return cursor.rowcount
+            return self._insert_playlist_tracks(connection, playlist_id, tracks)
+
+    @staticmethod
+    def _insert_playlist_tracks(connection: sqlite3.Connection, playlist_id: int, tracks: list[Track]) -> int:
+        cursor = connection.executemany(
+            """INSERT OR IGNORE INTO playlist_tracks (
+                   playlist_id, bvid, page_number, is_standalone
+               ) VALUES (?, ?, ?, ?)""",
+            ((playlist_id, *track.playlist_id) for track in tracks),
+        )
+        return cursor.rowcount
 
     def remove_track_from_playlist(self, playlist_id: int, track: Track) -> None:
         with self._connect() as connection:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.cookiejar import CookieJar
 from typing import Callable
 from urllib.error import HTTPError, URLError
@@ -17,7 +17,7 @@ import time
 
 from PySide6.QtCore import QIODevice
 
-from echoplay.models import Track
+from echoplay.models import Track, VideoChapter
 from echoplay.services.bilibili import WEB_HEADERS
 from echoplay.services.stream_quality import (
     DEFAULT_STREAM_QUALITY,
@@ -32,6 +32,7 @@ from echoplay.services.wbi import mixin_key as _wbi_mixin_key, sign_query as _si
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 PAGE_LIST_URL = "https://api.bilibili.com/x/player/pagelist"
 PLAY_URL = "https://api.bilibili.com/x/player/wbi/playurl"
+PLAYER_INFO_URL = "https://api.bilibili.com/x/player/wbi/v2"
 MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 8
 AUDIO_READ_TIMEOUT_SECONDS = 8
@@ -47,6 +48,7 @@ class AudioStream:
     format_hint: str
     backup_urls: tuple[str, ...] = ()
     bandwidth: int = 192000
+    cid: int | None = None
 
     @property
     def startup_bytes(self) -> int:
@@ -354,4 +356,28 @@ def resolve_audio_stream(
     headers = {"User-Agent": WEB_HEADERS["User-Agent"], "Referer": referer}
     if cookies:
         headers["Cookie"] = "; ".join(f"{key}={value}" for key, value in cookies.items())
-    return select_real_stream(play_data, quality, headers)
+    return replace(select_real_stream(play_data, quality, headers), cid=int(cid))
+
+
+def fetch_video_chapters(track: Track, cid: int, cookies: dict[str, str]) -> tuple[VideoChapter, ...]:
+    query = urlencode({"bvid": track.bvid, "cid": cid})
+    data = _get_json(build_opener(), f"{PLAYER_INFO_URL}?{query}",
+                     referer=track.page_url or "https://www.bilibili.com/", cookies=cookies)
+    points = data.get("view_points") if isinstance(data, dict) else None
+    if not isinstance(points, list):
+        return ()
+    chapters = []
+    for point in points:
+        # Type 2 is a chapter. The endpoint can also return standalone highlights.
+        if not isinstance(point, dict) or point.get("type", 2) != 2:
+            continue
+        title = point.get("content")
+        start, end = point.get("from"), point.get("to")
+        if (not isinstance(title, str) or not title.strip()
+                or type(start) not in (int, float) or type(end) not in (int, float)
+                or not 0 <= start < end <= 2_147_483_647):
+            continue
+        start_ms, end_ms = round(start * 1000), round(end * 1000)
+        if start_ms < end_ms:
+            chapters.append(VideoChapter(start_ms, end_ms, title.strip()))
+    return tuple(sorted(set(chapters), key=lambda chapter: (chapter.start_ms, chapter.end_ms, chapter.title)))

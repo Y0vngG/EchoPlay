@@ -24,6 +24,7 @@ class RangeAudioTests(unittest.TestCase):
                                              bandwidth=bandwidth))
         device.open(QIODevice.OpenModeFlag.ReadOnly)
         self.addCleanup(device.close)
+        self.addCleanup(device.clear_cached_data)
         return device
 
     def test_startup_budget_tracks_bitrate(self):
@@ -61,7 +62,7 @@ class RangeAudioTests(unittest.TestCase):
     def test_reader_returns_cached_bytes_without_waiting_for_budget(self):
         device = self.device(64000)
         device._size = BLOCK_SIZE * 2
-        device._blocks[0] = bytearray(b"x" * 1000)
+        device._blocks.append(0, b"x" * 1000)
         result = []
         entered = threading.Event()
         done = threading.Event()
@@ -75,7 +76,7 @@ class RangeAudioTests(unittest.TestCase):
             self.assertTrue(entered.wait(1))
             self.assertTrue(done.wait(1))
             with device._condition:
-                device._blocks[0].extend(b"x" * 13000)
+                device._blocks.append(0, b"x" * 13000)
                 device._condition.notify_all()
             self.assertTrue(done.wait(1))
             self.assertEqual(result, [b"x" * 100])
@@ -99,3 +100,43 @@ class RangeAudioTests(unittest.TestCase):
                    return_value=Response(b"x" * 100, 0, 99)):
             self.assertEqual(device.download(lambda: ready.append(True), lambda *args: None), 100)
         self.assertEqual(ready, [True])
+
+    def test_large_track_spills_to_disk_and_keeps_out_of_order_seeks_available(self):
+        data = bytes(range(256)) * (BLOCK_SIZE * 5 // 256)
+        device = self.device()
+        target = BLOCK_SIZE * 4
+        requests = []
+
+        def opening(request, **kwargs):
+            start, end = map(int, request.get_header("Range").removeprefix("bytes=").split("-"))
+            requests.append(start)
+            return Response(data, start, min(end, len(data) - 1))
+
+        with patch.object(device._transport, "open", side_effect=opening), \
+                patch("echoplay.services.range_audio.MEMORY_CACHE_LIMIT", BLOCK_SIZE):
+            self.assertEqual(device.download(lambda: device.seek(target), lambda *_: None), len(data))
+        self.assertEqual(requests[:2], [0, target])
+        cache = device._blocks
+        file = cache._file
+        self.assertIsNotNone(file)
+        self.assertFalse(cache._memory)
+        for position in (target + 10, BLOCK_SIZE + 50, 0, len(data)):
+            self.assertTrue(device.seek(position))
+            self.assertEqual(device.readData(80), data[position:position + 80])
+        device.clear_cached_data()
+        self.assertTrue(file.closed)
+
+    def test_audio_cache_uses_memory_if_temporary_storage_cannot_be_opened(self):
+        data = b"x" * (BLOCK_SIZE * 2)
+        device = self.device()
+
+        def opening(request, **kwargs):
+            start, end = map(int, request.get_header("Range").removeprefix("bytes=").split("-"))
+            return Response(data, start, min(end, len(data) - 1))
+
+        with patch.object(device._transport, "open", side_effect=opening), \
+                patch("echoplay.services.range_audio.MEMORY_CACHE_LIMIT", BLOCK_SIZE), \
+                patch("echoplay.services.range_audio.TemporaryFile", side_effect=OSError("temp unavailable")):
+            self.assertEqual(device.download(lambda: None, lambda *_: None), len(data))
+        self.assertTrue(device.seek(BLOCK_SIZE + 5))
+        self.assertEqual(device.readData(80), b"x" * 80)

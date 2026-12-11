@@ -1,4 +1,5 @@
 import os
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 import tempfile
@@ -106,6 +107,7 @@ class LibraryAddNamingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = LibraryStore(Path(directory) / "library.db")
             settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+            playlist = store.create_playlist("从浏览记录添加")
             first = Track("BVhistory", "Archive - P1 Artist A - Chapter One", "Uploader", "03:00", "", "",
                           part_title="Artist A - Chapter One", video_title="Archive", page_count=2)
             second = replace(first, title="Archive - P2 Artist B - Chapter Two", page_number=2,
@@ -134,6 +136,8 @@ class LibraryAddNamingTests(unittest.TestCase):
                 self.assertIn("Chapter Two", phrases)
                 phrases["Chapter Two"].click()
                 QTest.keyClicks(dialog.artist_field, "Shared Artist")
+                if join_collection:
+                    dialog.playlist_field.setCurrentIndex(dialog.playlist_field.findData(playlist))
                 (dialog.join_collection_button if join_collection else dialog.join_button).click()
                 return dialog.result()
 
@@ -163,10 +167,12 @@ class LibraryAddNamingTests(unittest.TestCase):
                                 self.assertEqual(store.list_collection_tracks(first.bvid), [])
                                 self.assertEqual([(t.page_number, t.title, t.is_standalone)
                                                   for t in store.list_tracks()], [(2, "Chapter Two", True)])
+                                self.assertEqual(store.count_tracks(playlist), 0)
                                 self.assertTrue(add.isEnabled())
                         fetch.assert_called_once()
                         self.assertEqual([(t.part_title, t.artist) for t in store.list_collection_tracks(first.bvid)],
                                          [("Chapter One", "Shared Artist"), ("Chapter Two", "Shared Artist")])
+                        self.assertEqual({track.page_number for track in store.list_playlist_tracks(playlist)}, {1, 2})
                         window._append_search_results([first], 0)
                         discover_item = window.results.item(0)
                         self.assertTrue(window.search_result_collection_badges[id(discover_item)].property("hasPages"))
@@ -241,7 +247,8 @@ class LibraryAddNamingTests(unittest.TestCase):
                 window = MainWindow(store)
                 try:
                     playlist = store.create_playlist("歌单")
-                    window.selected_library_playlist_id = playlist
+                    other_playlist = store.create_playlist("其他歌单")
+                    window.selected_library_playlist_id = other_playlist
                     window.search_input.setText("https://www.bilibili.com/video/BVcollection")
                     with patch.object(LibraryAddDialog, "exec", return_value=0):
                         window.search()
@@ -249,9 +256,16 @@ class LibraryAddNamingTests(unittest.TestCase):
                     self.assertTrue(window.search_button.isEnabled())
                     self.assertIn("取消", window.search_status.text())
 
-                    with patch.object(LibraryAddDialog, "exec", confirm):
+                    def confirm_destination(dialog):
+                        self.assertEqual(dialog.playlist_field.currentText(), "全部歌曲")
+                        self.assertIsNone(dialog.playlist_field.currentData())
+                        dialog.playlist_field.setCurrentIndex(dialog.playlist_field.findData(playlist))
+                        return confirm(dialog)
+
+                    with patch.object(LibraryAddDialog, "exec", confirm_destination):
                         window.search()
-                    self.assertEqual(store.count_tracks(playlist), 1)
+                    self.assertEqual(store.count_tracks(playlist), 2)
+                    self.assertEqual(store.count_tracks(other_playlist), 0)
                     pages = sorted(store.list_tracks(), key=lambda track: track.page_number)
                     self.assertEqual([(p.part_title, p.artist) for p in pages],
                                      [("One", "Artist A"), ("Two Words", "Artist A")])
@@ -259,7 +273,7 @@ class LibraryAddNamingTests(unittest.TestCase):
                     self.assertEqual({p.author for p in pages}, {"上传者"})
                     self.assertEqual({p.page_number for p in store.list_tracks("Artist A")}, {1, 2})
                     self.assertEqual(store.list_playlist_tracks(playlist, "Artist A")[0].page_number, 1)
-                    self.assertEqual(window.library_items.item(0).data(Qt.ItemDataRole.UserRole).title, "One")
+                    self.assertEqual(window.library_items.count(), 0)
                     window.selected_library_playlist_id = None
                     window.refresh_library()
                     self.assertEqual([window.library_items.item(i).data(Qt.ItemDataRole.UserRole).title
@@ -274,7 +288,7 @@ class LibraryAddNamingTests(unittest.TestCase):
 
                     manual_pages = [replace(page, bvid="BVmanual") for page in (first, second)]
                     with patch.object(LibraryAddDialog, "exec", confirm_manual_artist):
-                        window._save_library_tracks(window._prompt_library_names(manual_pages), None)
+                        window._save_library_tracks(*window._prompt_library_names(manual_pages))
                     self.assertEqual({p.artist for p in store.list_collection_tracks("BVmanual")},
                                      {"Manual collection artist"})
 
@@ -285,6 +299,7 @@ class LibraryAddNamingTests(unittest.TestCase):
                         dialog.title_input.selectAll()
                         QTest.keyClicks(dialog.title_input, "Standalone name")
                         QTest.keyClicks(dialog.artist_field, "Manual artist")
+                        dialog.playlist_field.setCurrentIndex(dialog.playlist_field.findData(playlist))
                         dialog.join_button.click()
                         return dialog.result()
 
@@ -293,7 +308,12 @@ class LibraryAddNamingTests(unittest.TestCase):
                     standalone_saved = store.list_tracks("Manual artist")[0]
                     self.assertTrue(standalone_saved.is_standalone)
                     self.assertEqual(standalone_saved.title, "Standalone name")
-                    self.assertEqual(store.count_tracks(playlist), 2)
+                    self.assertEqual(store.count_tracks(playlist), 3)
+
+                    store.delete_playlist(other_playlist)
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        store.add_tracks([replace(standalone, bvid="BVdeleted")], playlist_id=other_playlist)
+                    self.assertEqual(store.list_collection_tracks("BVdeleted"), [])
                 finally:
                     window.close()
 
@@ -318,7 +338,7 @@ class LibraryAddNamingTests(unittest.TestCase):
             with patch("echoplay.ui.main_window.load_session", return_value={}), \
                     patch("echoplay.ui.main_window.fetch_video_pages", new=fetch_pages), \
                     patch.object(MainWindow, "_start_worker", start_worker), \
-                    patch.object(MainWindow, "_prompt_library_names", side_effect=lambda pages: pages):
+                    patch.object(MainWindow, "_prompt_library_names", side_effect=lambda pages, **_: (pages, None)):
                 window = MainWindow(store)
                 try:
                     window.show()

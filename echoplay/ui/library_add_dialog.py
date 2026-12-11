@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from echoplay.library_naming import TitleSuggestions
-from echoplay.ui.widgets import OutlinedPushButton
+from echoplay.ui.widgets import OutlinedPushButton, PlaylistDestinationCombo
 
 
 @dataclass(frozen=True)
@@ -26,13 +26,37 @@ class LibraryNameSelection:
     title_from_suggestion: bool
     artist_overridden: bool
     join_collection: bool
+    playlist_id: int | None = None
+
+
+def choose_playlist_destination(parent: QWidget, playlists: list[tuple[int, str]]) -> tuple[int | None, bool]:
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("加入歌单")
+    dialog.resize(360, 0)
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(QLabel("这条音频已在曲库中。请选择歌单。"))
+    destination = PlaylistDestinationCombo(playlists, dialog)
+    destination.setAccessibleName("加入歌单")
+    layout.addWidget(destination)
+    buttons = QDialogButtonBox()
+    buttons.addButton(OutlinedPushButton("加入"), QDialogButtonBox.ButtonRole.AcceptRole)
+    buttons.addButton(OutlinedPushButton("取消"), QDialogButtonBox.ButtonRole.RejectRole)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    try:
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        return destination.currentData(), accepted
+    finally:
+        dialog.deleteLater()
 
 
 class LibraryAddDialog(QDialog):
     JOIN_COLLECTION = 2
 
     def __init__(self, suggestions: TitleSuggestions, is_collection: bool, parent: QWidget, *,
-                 allow_collection: bool = False, renaming: bool = False):
+                 allow_collection: bool = False, renaming: bool = False,
+                 playlists: list[tuple[int, str]] | None = None):
         super().__init__(parent)
         self.setWindowTitle("重命名曲目" if renaming else "添加合集到曲库" if is_collection else "添加到曲库")
         self.resize(480, 0)
@@ -52,6 +76,15 @@ class LibraryAddDialog(QDialog):
         self.artist_field = self._add_field(layout, "歌手", suggestions.artist, phrases)
         self.title_input.textEdited.connect(self._title_edited)
         self.artist_field.textEdited.connect(self._artist_edited)
+
+        self.playlist_field = None
+        if playlists:
+            self.playlist_field = PlaylistDestinationCombo(playlists)
+            caption = QLabel("加入歌单")
+            caption.setBuddy(self.playlist_field)
+            self.playlist_field.setAccessibleName(caption.text())
+            layout.addWidget(caption)
+            layout.addWidget(self.playlist_field)
 
         buttons = QDialogButtonBox()
         self.join_button = OutlinedPushButton("保存" if renaming else "加入")
@@ -95,7 +128,8 @@ class LibraryAddDialog(QDialog):
             return None
         return LibraryNameSelection(title, self.artist_field.text().strip(),
                                     self.title_from_suggestion, self.artist_overridden,
-                                    result == self.JOIN_COLLECTION)
+                                    result == self.JOIN_COLLECTION,
+                                    self.playlist_field.currentData() if self.playlist_field is not None else None)
 
     def _add_field(self, layout: QVBoxLayout, label: str, value: str, phrases: list[str]) -> QLineEdit:
         field = QLineEdit(value)

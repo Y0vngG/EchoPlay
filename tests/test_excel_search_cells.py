@@ -185,7 +185,7 @@ class ExcelSearchCellTests(unittest.TestCase):
                                 search_cells = layout.cellRect(1, 0).united(layout.cellRect(1, 7))
                                 self.assertEqual(window.search_input.geometry(), search_cells)
                             sidebar_width = window.sidebar.width()
-                            boundary = gutter + window.library_browse_modes.button(0).width()
+                            boundary = gutter + window.sidebar.property("firstColumnWidth")
                             self.assertEqual(header.column_edges,
                                              (0, gutter, boundary, *(gutter + sidebar_width + x for x in edges)))
                             if shared_edges is None:
@@ -203,8 +203,14 @@ class ExcelSearchCellTests(unittest.TestCase):
                             self.assertEqual(first_number.mapTo(window, QPoint(0, first_number.height())),
                                              gutter_numbers.mapTo(window, QPoint()))
                             self.assertEqual(window.excel_row_header.mapTo(window, QPoint()).x(), origin.x())
-                            self.assertEqual(window.library_browse_modes.button(1).mapTo(window, QPoint()).x(),
-                                             origin.x() + boundary)
+                            modes = window.library_browse_modes.buttons()
+                            self.assertEqual(sum(button.width() for button in modes), sidebar_width)
+                            self.assertLessEqual(max(button.width() for button in modes)
+                                                 - min(button.width() for button in modes), 1)
+                            left = gutter
+                            for button in modes:
+                                self.assertEqual(button.mapTo(window, QPoint()).x(), left)
+                                left += button.width()
                             self.assertEqual(transport.column_edges, edges)
                             self.assertEqual(transport.width(), edges[-1])
                             self.assertEqual(transport.mapTo(window, QPoint()).x(),
@@ -214,16 +220,16 @@ class ExcelSearchCellTests(unittest.TestCase):
                             self.assertEqual(sheet.mapTo(window, QPoint()).y() % 28, first_row % 28)
                             self.assertEqual(window.sidebar.height() % 28, 0)
                             for index, control in enumerate((
-                                window.search_nav_button,
+                                window.search_nav_button, window.subscriptions_nav_button,
                                 window.sidebar_history_button, window.settings_nav_button,
                             )):
                                 self.assertEqual(control.height(), 28)
                                 self.assertEqual(control.mapTo(window, QPoint()).y(),
                                                  first_row + index * 28)
                             self.assertEqual(window.library_browse_modes.button(0).mapTo(window, QPoint()).y(),
-                                             first_row + 3 * 28)
-                            self.assertEqual(window.library_playlist_list.mapTo(window, QPoint()).y(),
                                              first_row + 4 * 28)
+                            self.assertEqual(window.library_playlist_list.mapTo(window, QPoint()).y(),
+                                             first_row + 5 * 28)
                             panels = (transport, sheet) if sheet is window.settings_excel_cells else (transport,)
                             for panel in panels:
                                 for control, cell in panel._cells.items():

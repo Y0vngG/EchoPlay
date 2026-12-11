@@ -13,14 +13,37 @@ from PySide6.QtCore import QSettings
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from echoplay.models import Track
-from echoplay.services.playback import MAX_JSON_RESPONSE_BYTES, _get_json, resolve_audio_stream
+from echoplay.models import Track, VideoChapter
+from echoplay.services.playback import MAX_JSON_RESPONSE_BYTES, _get_json, fetch_video_chapters, resolve_audio_stream
 from echoplay.services.stream_quality import has_active_vip, select_real_stream
 from echoplay.storage import LibraryStore
 from echoplay.ui.main_window import MainWindow
 
 
 class StreamSelectionTests(unittest.TestCase):
+    def test_chapter_metadata_uses_the_resolved_part_and_skips_invalid_ranges(self):
+        track = Track("BV1234567890", "Video", "", "03:00", "", "https://www.bilibili.com/video/BV1234567890/?p=2",
+                      page_number=2)
+        points = [
+            {"type": 2, "from": 30.5, "to": 180, "content": "  第二章  "},
+            {"from": 0, "to": 30.5, "content": "第一章"},
+            {"from": 0, "to": 30.5, "content": "第一章"},
+            {"from": 10, "to": 4, "content": "反向"},
+            {"from": 0, "to": float("inf"), "content": "无穷"},
+            {"from": 0, "to": 5, "content": "  "},
+            {"type": 1, "from": 11, "to": 12, "content": "看点"},
+            None,
+        ]
+        with patch("echoplay.services.playback._get_json", return_value={"view_points": points}) as request:
+            chapters = fetch_video_chapters(track, 123, {})
+        self.assertEqual(chapters, (VideoChapter(0, 30500, "第一章"), VideoChapter(30500, 180000, "第二章")))
+        url = urlsplit(request.call_args.args[1])
+        self.assertEqual(url.path, "/x/player/wbi/v2")
+        self.assertEqual(parse_qs(url.query), {"bvid": [track.bvid], "cid": ["123"]})
+        self.assertEqual(request.call_args.kwargs["referer"], track.page_url)
+        with patch("echoplay.services.playback._get_json", return_value={}):
+            self.assertEqual(fetch_video_chapters(track, 123, {}), ())
+
     def test_membership_requires_active_not_expired_status(self):
         self.assertFalse(has_active_vip({}))
         self.assertFalse(has_active_vip({"vipType": 2, "vipStatus": 0}))
@@ -106,6 +129,7 @@ class StreamSelectionTests(unittest.TestCase):
                 [{"page": 2, "cid": 123}, {"page": 1, "cid": 456}], {}, data,
             ]) as get_json, patch("echoplay.services.playback._wbi_mixin_key", return_value="key"):
                 result = resolve_audio_stream(track, {}, quality)
+                self.assertEqual(result.cid, 123)
                 part_request = urlsplit(get_json.call_args_list[0].args[1])
                 self.assertEqual(part_request.path, "/x/player/pagelist")
                 self.assertEqual(parse_qs(part_request.query), {"bvid": [track.bvid]})

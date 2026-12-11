@@ -2,6 +2,21 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class CreatorSubscription:
+    uploader_id: int
+    name: str
+    avatar_url: str = ""
+    followers: int | None = None
+
+
+@dataclass(frozen=True)
+class VideoChapter:
+    start_ms: int
+    end_ms: int
+    title: str
+
+
+@dataclass(frozen=True)
 class Track:
     bvid: str
     title: str
@@ -17,6 +32,8 @@ class Track:
     is_part_title_renamed: bool = False
     artist: str | None = None
     page_count: int | None = None
+    uploader_id: int | None = None
+    published_at: int | None = None
 
     @property
     def display_artist(self) -> str:

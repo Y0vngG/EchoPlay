@@ -63,8 +63,11 @@ class SavedButtonTests(unittest.TestCase):
                     self.assertEqual((migrated.part_title, migrated.artist), (saved.title, saved.artist))
                     self.assertEqual(store.list_playlist_tracks(playlist), [migrated])
 
-                    window.add_to_library(standalone)
+                    destination = store.create_playlist("Another playlist")
+                    with patch("echoplay.ui.main_window.choose_playlist_destination", return_value=(destination, True)):
+                        window.add_to_library(standalone)
                     self.assertFalse(store.contains(standalone))
+                    self.assertEqual(store.list_playlist_tracks(destination), [migrated])
                     store.remove_library_page(second.bvid, second.page_number)
                     window.refresh_library()
                     self.assertTrue(button.isEnabled())

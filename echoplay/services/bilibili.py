@@ -1,7 +1,7 @@
 from http.cookiejar import CookieJar
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlparse
-from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
+from urllib.parse import urlencode, urljoin, urlparse
+from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener, urlopen
 import html
 import hashlib
 import threading
@@ -17,8 +17,9 @@ from echoplay.services.stream_quality import has_active_vip
 from echoplay.services.wbi import mixin_key, sign_query
 
 
-WBI_SEARCH_URL = "https://api.bilibili.com/x/web-interface/wbi/search/type"
+SEARCH_API_URL = "https://api.bilibili.com/x/web-interface/search/type"
 SEARCH_PAGE_URL = "https://search.bilibili.com/all"
+SEARCH_SUGGEST_URL = "https://s.search.bilibili.com/main/suggest"
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 HOME_URL = "https://www.bilibili.com/"
 SEARCH_VERIFICATION_MESSAGE = "B 站要求验证本次搜索请求，请稍后重试。"
@@ -47,9 +48,10 @@ class BilibiliError(RuntimeError):
 
 
 class SearchResults(list[Track]):
-    def __init__(self, tracks: list[Track], *, has_more: bool | None):
+    def __init__(self, tracks: list[Track], *, has_more: bool | None, total: int | None = None):
         super().__init__(tracks)
         self.has_more = has_more
+        self.total = total
 
 
 class _SearchVerificationRequired(BilibiliError):
@@ -108,20 +110,83 @@ def fetch_account_avatar(url: str) -> bytes:
     return image_data
 
 
-def fetch_video_from_url(video_url: str) -> Track:
-    parsed_url = urlparse(video_url.strip())
-    hostname = (parsed_url.hostname or "").lower()
-    if (
-        parsed_url.scheme not in {"http", "https"}
-        or not (hostname == "bilibili.com" or hostname.endswith(".bilibili.com"))
-    ):
+def normalize_video_id(value: str) -> str | None:
+    if re.fullmatch(r"(?i:bv)[0-9A-Za-z]{10}", value):
+        return "BV" + value[2:]
+    if re.fullmatch(r"(?i:av)[0-9]+", value):
+        return value.lower()
+    return None
+
+
+def is_video_link(value: str) -> bool:
+    return value.lower().startswith((
+        "http://", "https://", "b23.tv/", "bilibili.com/", "www.bilibili.com/", "m.bilibili.com/",
+    ))
+
+
+def _video_link_url(value: str):
+    try:
+        url = urlparse(value)
+        if url.scheme in {"http", "https"} and url.hostname and url.netloc.lower() == url.hostname:
+            return url
+    except ValueError:
+        pass
+    raise BilibiliError("请输入有效的 B 站视频链接。")
+
+
+class _ManualVideoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _resolve_video_link(value: str) -> str:
+    url = _video_link_url(value)
+    if url.hostname == "b23.tv":
+        opener = build_opener(_ManualVideoRedirect())
+        for _ in range(3):
+            request = Request(url.geturl(), headers={"User-Agent": WEB_HEADERS["User-Agent"]})
+            try:
+                with opener.open(request, timeout=5):
+                    break
+            except HTTPError as exc:
+                location = exc.headers.get("Location")
+                exc.close()
+                if exc.code not in {301, 302, 303, 307, 308} or not location:
+                    break
+                url = _video_link_url(urljoin(url.geturl(), location))
+                if url.hostname != "b23.tv":
+                    break
+            except URLError as exc:
+                raise BilibiliError("无法读取 B 站短链接，请检查网络后重试。") from exc
+    if url.hostname != "bilibili.com" and not url.hostname.endswith(".bilibili.com"):
         raise BilibiliError("请输入有效的 B 站视频链接。")
-
-    match = re.fullmatch(r"/video/(BV[0-9A-Za-z]{10}|av[0-9]+)/?", parsed_url.path)
-    if not match:
+    video_id = normalize_video_id(url.path.removeprefix("/video/").rstrip("/"))
+    if not url.path.startswith("/video/") or video_id is None:
         raise BilibiliError("无法识别该视频链接，请使用 B 站视频播放页链接。")
+    return video_id
 
-    video_id = match.group(1)
+
+def fetch_video_from_url(video_url: str) -> Track:
+    video_url = video_url.strip()
+    if "://" not in video_url:
+        video_url = f"https://{video_url}"
+    return _fetch_video_by_id(_resolve_video_link(video_url))
+
+
+def _uploader_id(value) -> int | None:
+    if type(value) is int and 0 < value < 2**63:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value):
+        number = int(value)
+        return number if 0 < number < 2**63 else None
+    return None
+
+
+def _publication_timestamp(value) -> int | None:
+    return value if type(value) is int and 0 < value < 253402272000 else None
+
+
+def _fetch_video_by_id(video_id: str) -> Track:
     query_key = "bvid" if video_id.startswith("BV") else "aid"
     query_value = video_id[2:] if query_key == "aid" else video_id
     query = urlencode({query_key: query_value})
@@ -143,6 +208,7 @@ def fetch_video_from_url(video_url: str) -> Track:
         else f"{minutes}:{seconds:02d}"
     )
     owner = data.get("owner") or {}
+    pages = data.get("pages")
     return Track(
         bvid=bvid,
         title=title,
@@ -151,6 +217,9 @@ def fetch_video_from_url(video_url: str) -> Track:
         cover_url=cover_url,
         page_url=f"https://www.bilibili.com/video/{bvid}",
         video_title=title,
+        page_count=len(pages) if isinstance(pages, list) and pages else None,
+        uploader_id=_uploader_id(owner.get("mid")),
+        published_at=_publication_timestamp(data.get("pubdate")),
     )
 
 
@@ -165,6 +234,8 @@ def fetch_video_pages(track: Track) -> list[Track]:
     video_title = str(data.get("title") or track.title).strip()
     owner = data.get("owner") or {}
     author = str(owner.get("name") or track.author)
+    uploader_id = _uploader_id(owner.get("mid")) or track.uploader_id
+    published_at = _publication_timestamp(data.get("pubdate")) or track.published_at
     page_tracks: list[Track] = []
     for page_data in pages:
         page_number = int(page_data.get("page") or 0)
@@ -193,6 +264,8 @@ def fetch_video_pages(track: Track) -> list[Track]:
                 page_number=page_number,
                 part_title=part_title,
                 video_title=video_title,
+                uploader_id=uploader_id,
+                published_at=published_at,
             )
         )
     if not page_tracks:
@@ -204,14 +277,13 @@ class _SearchSession:
     def __init__(self):
         self.lock = threading.Lock()
         self.opener = None
-        self.key = None
-        self.expires_at = 0
+        self.cookies = CookieJar()
+        self.creator_key: tuple[str, float] | None = None
         self.results: OrderedDict[tuple[str, int, int], tuple[float, dict]] = OrderedDict()
 
 
 _SEARCH_SESSIONS = OrderedDict()
 _SEARCH_SESSIONS_LOCK = threading.Lock()
-_SEARCH_SESSION_TTL = 600
 _SEARCH_RESULTS_TTL = 30
 _SEARCH_RESULTS_MAX_PAGES = 24
 _SEARCH_TLS_RETRY_DELAY = 0.4
@@ -250,17 +322,25 @@ def _cache_cover(url, data):
 
 def search_videos(
     keyword: str,
-    limit: int = 30,
+    limit: int = 20,
     cookies: dict[str, str] | None = None,
     page: int = 1,
 ) -> SearchResults:
     if page < 1:
         raise ValueError("搜索页码必须大于零。")
+    keyword = keyword.strip()
+    if not keyword:
+        raise ValueError("请输入搜索关键词。")
+    limit = min(max(limit, 1), 50)
+    video_id = normalize_video_id(keyword)
+    if video_id is not None:
+        tracks = [_fetch_video_by_id(video_id)] if page == 1 else []
+        return SearchResults(tracks, has_more=False, total=1)
     session = _search_session(cookies)
     cache_key = (keyword, limit, page)
 
     try:
-        request_headers = dict(WEB_HEADERS)
+        request_headers = dict(WEB_HEADERS, Referer=HOME_URL, Origin=HOME_URL.rstrip("/"))
         if cookies:
             request_headers["Cookie"] = "; ".join(f"{key}={value}" for key, value in cookies.items())
         with session.lock:
@@ -275,46 +355,80 @@ def search_videos(
                 while len(session.results) > _SEARCH_RESULTS_MAX_PAGES:
                     session.results.popitem(last=False)
     except HTTPError as exc:
-        session.expires_at = 0
         if exc.code == 412:
             raise BilibiliError(SEARCH_BLOCKED_MESSAGE) from exc
         if exc.code == 429:
             raise BilibiliError(SEARCH_RATE_LIMIT_MESSAGE) from exc
         raise BilibiliError(f"B 站搜索请求失败：HTTP {exc.code}") from exc
     except URLError as exc:
-        session.expires_at = 0
         if isinstance(exc.reason, ConnectionRefusedError):
             raise BilibiliError("无法连接 B 站搜索服务，请检查网络或系统代理后重试。") from exc
         raise BilibiliError(f"请求 B 站搜索服务失败：{exc.reason}") from exc
-    except _SearchVerificationRequired:
-        raise
     except BilibiliError:
-        session.expires_at = 0
         raise
     except Exception as exc:
-        session.expires_at = 0
         raise BilibiliError(f"无法准备 B 站访客搜索请求：{exc}") from exc
 
     results = data.get("result") or []
-    tracks: list[Track] = []
+    tracks: dict[str, Track] = {}
     for item in results:
-        bvid = item.get("bvid")
-        if not bvid:
+        if not isinstance(item, dict):
             continue
-        title = html.unescape(re.sub(r"</?em[^>]*>", "", str(item.get("title", ""))))
-        duration = str(item.get("duration", ""))
-        cover = str(item.get("pic", ""))
+        bvid = item.get("bvid")
+        if not isinstance(bvid, str) or not re.fullmatch(r"BV[0-9A-Za-z]+", bvid) or bvid in tracks:
+            continue
+        title = html.unescape(re.sub(
+            r"</?em\b[^>]*>", "", str(item.get("title") or ""), flags=re.I,
+        )).strip() or bvid
+        duration = str(item.get("duration") or "")
+        cover = str(item.get("pic") or "").strip()
         if cover.startswith("//"):
             cover = f"https:{cover}"
-        tracks.append(Track(
+        tracks[bvid] = Track(
             bvid=bvid,
             title=title,
-            author=str(item.get("author", "")),
+            author=str(item.get("author") or "").strip(),
             duration=duration,
             cover_url=cover,
             page_url=f"https://www.bilibili.com/video/{bvid}",
-        ))
-    return SearchResults(tracks, has_more=_search_page_has_more(data, page))
+            video_title=title,
+            uploader_id=_uploader_id(item.get("mid")),
+            published_at=_publication_timestamp(item.get("pubdate")),
+        )
+    total = data.get("numResults")
+    return SearchResults(
+        list(tracks.values()), has_more=_search_page_has_more(data, page),
+        total=total if type(total) is int and total >= 0 else None,
+    )
+
+
+def fetch_search_suggestions(keyword: str) -> list[str]:
+    query = urlencode({
+        "term": keyword, "main_ver": "v1", "func": "suggest", "suggest_type": "accurate",
+        "sub_type": "tag", "tag_num": 8, "highlight": "",
+    })
+    request = Request(f"{SEARCH_SUGGEST_URL}?{query}", headers={
+        "User-Agent": WEB_HEADERS["User-Agent"], "Referer": WEB_HEADERS["Referer"],
+    })
+    try:
+        with urlopen(request, timeout=3) as response:
+            payload = json.loads(response.read(64 * 1024))
+        if payload.get("code") != 0:
+            return []
+        tags = (payload.get("result") or {}).get("tag") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    if not isinstance(tags, list):
+        return []
+    words = {}
+    for tag in tags:
+        if isinstance(tag, dict):
+            word = tag.get("value") or tag.get("term")
+            if isinstance(word, str) and 0 < len(word.strip()) <= 100:
+                words.setdefault(word.strip(), None)
+                if len(words) == 8:
+                    break
+    return list(words)
 
 
 def _search_page_has_more(data: dict, page: int) -> bool | None:
@@ -329,22 +443,107 @@ def _search_page_has_more(data: dict, page: int) -> bool | None:
 
 
 def _request_search_page(session: _SearchSession, keyword: str, limit: int, page: int, headers: dict[str, str]) -> dict:
-    if session.opener is None or time.monotonic() >= session.expires_at:
-        session.opener = build_opener(HTTPCookieProcessor(CookieJar()))
-        _read_search_response(session.opener, Request(HOME_URL, headers=headers), max_bytes=4096)
-        session.key = mixin_key(_open_nav_data(session.opener, headers))
-        session.expires_at = time.monotonic() + _SEARCH_SESSION_TTL
-    params = {
+    opener = _prepare_public_session(session, headers)
+    query = urlencode({
         "search_type": "video",
         "keyword": keyword,
         "page": page,
-        "page_size": limit,
-        "order": "totalrank",
-        "web_location": 1550101,
-        "wts": int(time.time()),
-    }
-    query = sign_query(params, session.key, clean_values=False)
-    return _open_api_json(session.opener, f"{WBI_SEARCH_URL}?{query}", headers)
+        "pagesize": limit,
+    })
+    return _open_api_json(opener, f"{SEARCH_API_URL}?{query}", headers)
+
+
+def _prepare_public_session(session: _SearchSession, headers: dict[str, str]):
+    if session.opener is None:
+        opener = build_opener(HTTPCookieProcessor(session.cookies))
+        homepage = Request(HOME_URL, headers=dict(headers, Accept="text/html"))
+        _read_search_response(opener, homepage, max_bytes=0, check_verification=True)
+        session.opener = opener
+    return session.opener
+
+
+def fetch_creator_profile(uploader_id: int) -> tuple[str, str, int | None]:
+    session = _search_session(None)
+    headers = dict(WEB_HEADERS, Referer=HOME_URL, Origin=HOME_URL.rstrip("/"))
+    query = urlencode({"mid": uploader_id})
+    with session.lock:
+        opener = _prepare_public_session(session, headers)
+        data = _open_api_json(opener, f"https://api.bilibili.com/x/web-interface/card?{query}", headers)
+    card = data.get("card") or {}
+    followers = data.get("follower", card.get("fans"))
+    return str(card.get("name") or ""), str(card.get("face") or ""), (
+        followers if type(followers) is int and followers >= 0 else None
+    )
+
+
+def fetch_creator_videos(
+    uploader_id: int, page: int, order: str, author: str, cookies: dict[str, str] | None = None,
+    *, keyword: str = "",
+) -> SearchResults:
+    session = _search_session(cookies)
+    headers = dict(WEB_HEADERS, Referer=HOME_URL, Origin=HOME_URL.rstrip("/"))
+    page_size = 30
+    with session.lock:
+        opener = _prepare_public_session(session, headers)
+        if cookies:
+            request = Request(NAV_URL)
+            session.cookies.add_cookie_header(request)
+            visitor = request.get_header("Cookie", "")
+            session_cookies = dict(field.strip().split("=", 1) for field in visitor.split(";") if "=" in field)
+            session_cookies.update(cookies)
+            headers["Cookie"] = "; ".join(f"{key}={value}" for key, value in session_cookies.items())
+        key = session.creator_key
+        if key is None or key[1] <= time.monotonic():
+            nav = _open_api_json(opener, NAV_URL, headers, allow_guest_nav=True)
+            key = (mixin_key(nav), time.monotonic() + 600)
+            session.creator_key = key
+        params = {
+            "mid": uploader_id, "pn": page, "ps": page_size,
+            "order": "click" if order == "click" else "pubdate",
+        }
+        if term := keyword.strip():
+            params["keyword"] = term
+        query = sign_query(params, key[0])
+        try:
+            data = _open_api_json(opener, f"https://api.bilibili.com/x/space/wbi/arc/search?{query}", headers)
+        except HTTPError as exc:
+            if exc.code == 412:
+                raise BilibiliError(SEARCH_BLOCKED_MESSAGE) from exc
+            if exc.code == 429:
+                raise BilibiliError(SEARCH_RATE_LIMIT_MESSAGE) from exc
+            raise
+    videos = (data.get("list") or {}).get("vlist") or []
+    tracks = []
+    for video in videos:
+        bvid = normalize_video_id(str(video.get("bvid") or ""))
+        if bvid is None or not bvid.startswith("BV"):
+            continue
+        title = str(video.get("title") or bvid)
+        cover = str(video.get("pic") or "")
+        tracks.append(Track(
+            bvid, title, str(video.get("author") or author), str(video.get("length") or ""),
+            f"https:{cover}" if cover.startswith("//") else cover,
+            f"https://www.bilibili.com/video/{bvid}", video_title=title, uploader_id=uploader_id,
+            published_at=_publication_timestamp(video.get("created")),
+        ))
+    total = (data.get("page") or {}).get("count")
+    total = total if type(total) is int and total >= 0 else None
+    return SearchResults(tracks, has_more=bool(videos) and (
+        page * page_size < total if total is not None else len(videos) >= page_size
+    ), total=total)
+
+
+def search_creator_public_videos(uploader_id: int, author: str, page: int, *, keyword: str = "") -> SearchResults:
+    keyword = keyword.strip()
+    video_id = normalize_video_id(keyword)
+    query = keyword if video_id else f"{author} {keyword}".strip()
+    results = search_videos(query, page=page)
+    terms = keyword.casefold().split() if video_id is None else []
+    return SearchResults(
+        [track for track in results
+         if track.uploader_id == uploader_id and all(term in track.title.casefold() for term in terms)],
+        has_more=results.has_more,
+    )
 
 
 def _read_search_response(opener, request: Request, *, max_bytes: int = -1, check_verification: bool = False) -> bytes:
@@ -354,6 +553,10 @@ def _read_search_response(opener, request: Request, *, max_bytes: int = -1, chec
                 if check_verification and response.headers.get(_SEARCH_VERIFICATION_HEADER):
                     raise _SearchVerificationRequired()
                 return response.read(max_bytes)
+        except HTTPError as exc:
+            if check_verification and exc.headers is not None and exc.headers.get(_SEARCH_VERIFICATION_HEADER):
+                raise _SearchVerificationRequired() from exc
+            raise
         except OSError as exc:
             reason = exc.reason if isinstance(exc, URLError) else exc
             if not isinstance(reason, ssl.SSLEOFError) and not (
@@ -366,14 +569,12 @@ def _read_search_response(opener, request: Request, *, max_bytes: int = -1, chec
             time.sleep(_SEARCH_TLS_RETRY_DELAY)
 
 
-def _open_api_json(opener, url: str, headers: dict[str, str] | None = None) -> dict:
+def _open_api_json(opener, url: str, headers: dict[str, str] | None = None, *, allow_guest_nav=False) -> dict:
     request = Request(url, headers=headers or WEB_HEADERS)
     try:
         body = _read_search_response(opener, request, check_verification=True)
         payload = json.loads(body.decode("utf-8"))
     except HTTPError as exc:
-        if exc.headers is not None and exc.headers.get(_SEARCH_VERIFICATION_HEADER):
-            raise _SearchVerificationRequired() from exc
         if exc.code in (412, 429):
             raise
         raise BilibiliError(f"B 站接口返回 HTTP {exc.code}") from exc
@@ -385,30 +586,14 @@ def _open_api_json(opener, url: str, headers: dict[str, str] | None = None) -> d
     if isinstance(data, dict) and "v_voucher" in data:
         raise _SearchVerificationRequired()
     code = payload.get("code")
+    if allow_guest_nav and code == -101 and isinstance(data.get("wbi_img"), dict):
+        return data
     if code != 0:
         if code in (-352, -412):
             raise BilibiliError(SEARCH_BLOCKED_MESSAGE)
         if code == -429:
             raise BilibiliError(SEARCH_RATE_LIMIT_MESSAGE)
         raise BilibiliError(payload.get("message") or f"B 站返回错误码 {code}")
-    return data
-
-
-def _open_nav_data(opener, headers: dict[str, str] | None = None) -> dict:
-    request = Request(NAV_URL, headers=headers or WEB_HEADERS)
-    try:
-        payload = json.loads(_read_search_response(opener, request).decode("utf-8"))
-    except HTTPError as exc:
-        if exc.code in (412, 429):
-            raise
-        raise BilibiliError(f"获取 B 站搜索签名信息失败：HTTP {exc.code}") from exc
-    except (URLError, BilibiliError):
-        raise
-    except Exception as exc:
-        raise BilibiliError(f"获取 B 站搜索签名信息失败：{exc}") from exc
-    data = payload.get("data") or {}
-    if not data.get("wbi_img"):
-        raise BilibiliError("B 站未返回 WBI 搜索签名信息。")
     return data
 
 

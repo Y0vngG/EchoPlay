@@ -6,7 +6,9 @@ from shiboken6 import isValid
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
+    QModelIndex,
     QObject,
+    QPersistentModelIndex,
     QPoint,
     QRect,
     QRectF,
@@ -24,16 +26,20 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSlider,
+    QComboBox,
     QDialog,
     QFrame,
     QGridLayout,
+    QHBoxLayout,
     QKeySequenceEdit,
     QLineEdit,
     QPushButton,
     QToolButton,
     QStyle,
     QStyleOptionButton,
+    QStyleOptionComboBox,
     QStyleOptionToolButton,
+    QStylePainter,
     QLabel,
     QListWidget,
     QListView,
@@ -42,6 +48,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QStackedWidget,
     QStyledItemDelegate,
+    QStyleOptionViewItem,
     QWidget,
     QVBoxLayout,
 )
@@ -82,8 +89,10 @@ class ButtonPointerState(QObject):
 
     def _check_pointer(self):
         button = self._hovered
-        target = QApplication.widgetAt(QCursor.pos())
+        position = QCursor.pos()
+        target = QApplication.widgetAt(position)
         if button is not None and (not isValid(button) or not button.isVisible() or not button.isEnabled()
+                                   or not button.rect().contains(button.mapFromGlobal(position))
                                    or target is None or not (target is button or button.isAncestorOf(target))):
             self._set_hovered(None)
 
@@ -213,6 +222,127 @@ def _draw_rounded_outline(painter, widget, corner_radius, color, background=None
     painter.restore()
 
 
+class ListPointerState(QObject):
+    def __init__(self, listing):
+        super().__init__(listing)
+        self.index = QPersistentModelIndex()
+        self._viewport = listing.viewport()
+        self._viewport.setMouseTracking(True)
+        self._viewport.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self._viewport.installEventFilter(self)
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setInterval(30)
+        self._hover_timer.timeout.connect(self._check_pointer)
+
+    def _set_index(self, index):
+        if self.index != index:
+            listing = self.parent()
+            for item in (self.index, index):
+                if item.isValid():
+                    self._viewport.update(listing.visualRect(QModelIndex(item)))
+            self.index = QPersistentModelIndex(index)
+        if index.isValid():
+            if not self._hover_timer.isActive():
+                self._hover_timer.start()
+        else:
+            self._hover_timer.stop()
+
+    def clear(self):
+        self._set_index(QPersistentModelIndex())
+
+    def _check_pointer(self):
+        viewport = self._viewport
+        global_pos = QCursor.pos()
+        point = viewport.mapFromGlobal(global_pos)
+        target = QApplication.widgetAt(global_pos)
+        if (viewport.rect().contains(point) and target is not None
+                and (target is viewport or viewport.isAncestorOf(target))):
+            self._set_index(self.parent().indexAt(point))
+        else:
+            self.clear()
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+            self._set_index(self.parent().indexAt(event.position().toPoint()))
+        elif event.type() == QEvent.Type.Enter:
+            self._check_pointer()
+        elif event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):
+            self.clear()
+        return False
+
+
+class PlaylistDestinationOptions(QListView):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("playlistDestinationOptions")
+        self.keyboard_navigation = False
+        self.pointer_rows = ListPointerState(self)
+
+    def viewportEvent(self, event):
+        if self.keyboard_navigation and event.type() in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+            self.keyboard_navigation = False
+            self.viewport().update()
+        return super().viewportEvent(event)
+
+    def keyPressEvent(self, event):
+        self.pointer_rows.clear()
+        self.keyboard_navigation = True
+        super().keyPressEvent(event)
+        self.viewport().update()
+
+    def hideEvent(self, event):
+        self.keyboard_navigation = False
+        super().hideEvent(event)
+
+
+class PlaylistDestinationDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        view = self.parent()
+        option = QStyleOptionViewItem(option)
+        highlighted = view.pointer_rows.index == index or (
+            view.keyboard_navigation and bool(option.state & QStyle.StateFlag.State_Selected)
+        )
+        option.state &= ~(QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver
+                          | QStyle.StateFlag.State_HasFocus)
+        if highlighted:
+            option.state |= QStyle.StateFlag.State_MouseOver
+        super().paint(painter, option, index)
+
+
+class PlaylistDestinationCombo(QComboBox):
+    def __init__(self, playlists, parent=None):
+        super().__init__(parent)
+        self.setObjectName("playlistDestination")
+        view = PlaylistDestinationOptions(self)
+        self.setView(view)
+        self.setItemDelegate(PlaylistDestinationDelegate(view))
+        self._pointer_state = ButtonPointerState(self)
+        self.installEventFilter(self._pointer_state)
+        self.addItem("全部歌曲")
+        for playlist_id, name in playlists:
+            self.addItem(name, playlist_id)
+
+    def paintEvent(self, event):
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        painter = QStylePainter(self)
+        option.subControls &= ~QStyle.SubControl.SC_ComboBoxArrow
+        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
+        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
+
+        x = self.width() - 15
+        y = self.height() / 2
+        chevron = QPainterPath()
+        chevron.moveTo(x - 4, y - 2)
+        chevron.lineTo(x, y + 2)
+        chevron.lineTo(x + 4, y - 2)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(option.palette.placeholderText().color(), 1.5,
+                            Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.drawPath(chevron)
+        painter.end()
+
+
 def _outline_theme_window(widget):
     window = widget.window()
     while window is not None and not hasattr(window, "_outline_colors"):
@@ -321,22 +451,35 @@ class _DialogControlOutline(QWidget):
 
 
 class DialogControlOutlines(QObject):
-    """Attach the outline renderer to buttons and text fields inside Qt dialogs."""
+    """Use the snapped outline for bordered controls inside Qt dialogs."""
 
     def eventFilter(self, watched, event):
         if (event.type() == QEvent.Type.Show and isinstance(watched, QDialog)
                 and _outline_theme_window(watched) is self.parent()):
-            for control in (*watched.findChildren(QPushButton), *watched.findChildren(QLineEdit)):
+            for control in (*watched.findChildren(QPushButton), *watched.findChildren(QLineEdit),
+                            *watched.findChildren(QComboBox)):
                 if not control.property("pixelOutline"):
                     _DialogControlOutline(control)
         return False
 
 
 class SearchInput(QLineEdit):
+    compositionChanged = Signal(bool)
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.setProperty("pixelOutline", True)
+
+    def inputMethodEvent(self, event):
+        super().inputMethodEvent(event)
+        self.compositionChanged.emit(bool(event.preeditString()))
+
     def paintEvent(self, event):
         super().paintEvent(event)
-        if self.hasFocus() and self.window().skin != "excel":
-            paint_rounded_outline(self, 10)
+        window = _outline_theme_window(self)
+        if window is not None and window.skin != "excel":
+            role = "accent" if self.hasFocus() else "border"
+            paint_rounded_outline(self, 10, QColor(window._outline_colors[role]))
 
 
 class _ShortcutConflictHint(QLabel):
@@ -402,13 +545,17 @@ class ShortcutEditor(QKeySequenceEdit):
 
 
 class RecentSearchPopup(QListView):
-    """Show history without a native popup's mouse grab or focus transfer."""
+    """Show search options without a native popup's mouse grab or focus transfer."""
     keywordSelected = Signal(str)
     keywordDeleteRequested = Signal(str)
+    clearHistoryRequested = Signal()
+    dismissedByKeyboard = Signal()
 
-    def __init__(self, anchor, parent):
+    def __init__(self, anchor, parent, *, allow_delete=True):
         super().__init__(parent)
         self.anchor = anchor
+        self.allow_delete = allow_delete
+        self.header = None
         self.setObjectName("recentSearchKeywords")
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
@@ -430,7 +577,31 @@ class RecentSearchPopup(QListView):
         self.delete_button.clicked.connect(self._delete_hovered_keyword)
         self._delete_keyword = None
         self.delete_button.hide()
+        if self.allow_delete:
+            self.header = QWidget(self)
+            self.header.setFixedHeight(28)
+            header_layout = QHBoxLayout(self.header)
+            header_layout.setContentsMargins(8, 0, 8, 0)
+            title = QLabel("搜索历史", self.header)
+            title.setObjectName("recentSearchTitle")
+            header_layout.addWidget(title)
+            header_layout.addStretch()
+            clear_button = QToolButton(self.header)
+            clear_button.setObjectName("recentSearchClearButton")
+            clear_button.setText("清除全部")
+            clear_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            clear_button.clicked.connect(self.clearHistoryRequested.emit)
+            header_layout.addWidget(clear_button)
+            self.setViewportMargins(0, self.header.height(), 0, 0)
         self.hide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.header is not None:
+            viewport = self.viewport().geometry()
+            height = self.header.height()
+            self.header.setGeometry(viewport.left(), viewport.top() - height, viewport.width(), height)
 
     def show_below_input(self):
         if self.isVisible() or self.model().rowCount() == 0:
@@ -454,11 +625,14 @@ class RecentSearchPopup(QListView):
 
     def _popup_height(self, top):
         row_height = max(28, self.sizeHintForRow(0))
-        full_height = row_height * self.model().rowCount() + 2 * self.frameWidth() + 8
+        header_height = self.header.height() if self.header is not None else 0
+        full_height = header_height + row_height * self.model().rowCount() + 2 * self.frameWidth() + 8
         available_height = self.parentWidget().height() - top
         return max(0, min(full_height, available_height))
 
     def _show_delete_button(self, position):
+        if not self.allow_delete:
+            return
         index = self.indexAt(position)
         if not index.isValid():
             self.delete_button.hide()
@@ -524,10 +698,13 @@ class RecentSearchPopup(QListView):
         elif watched is self.anchor and kind == QEvent.Type.KeyPress:
             if event.key() == Qt.Key.Key_Escape:
                 self.hide()
+                self.dismissedByKeyboard.emit()
                 return True
             if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
                 row = self.currentIndex().row()
                 step = 1 if event.key() == Qt.Key.Key_Down else -1
+                if row < 0 and step < 0:
+                    row = 0
                 row = (row + step) % self.model().rowCount()
                 self.setCurrentIndex(self.model().index(row, 0))
                 return True
@@ -693,6 +870,19 @@ class WorksheetGridPen:
         pixels = round(width * scale) if width > 1 else 1
         start = round(edge * scale + origin) - (0 if inside else pixels)
         self.painter.fillRect(QRectF(left, (start - origin) / scale, right - left, pixels / scale), self.color)
+
+
+def _paint_empty_worksheet_grid(listing, painter, region):
+    viewport = listing.viewport()
+    painter.setClipRegion(region)
+    painter.fillRect(viewport.rect(), QColor(listing.property("sheetColor")))
+    grid = WorksheetGridPen(painter, QColor(listing.property("gridColor")))
+    for x in listing.property("worksheetColumns") or ():
+        grid.vertical(x + 1, 0, viewport.height())
+    height = ExcelSheetStack.cell_height
+    for y in range(height, viewport.height() + 1, height):
+        grid.horizontal(y, 0, viewport.width())
+    return grid
 
 
 class ExcelPageGrid(QGridLayout):
@@ -885,6 +1075,38 @@ class ExcelPlaybackCell(QFrame):
         painter.end()
 
 
+class SidebarResizeHandle(QWidget):
+    width_requested = Signal(int)
+
+    def __init__(self, sidebar):
+        super().__init__(sidebar)
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
+        self.setToolTip("拖动调整侧栏宽度")
+        self._drag_start = None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start = (event.globalPosition().x(), self.parentWidget().width())
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_start is not None:
+            start_x, start_width = self._drag_start
+            self.width_requested.emit(round(start_width + event.globalPosition().x() - start_x))
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_start is not None:
+            self._drag_start = None
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+
 class ExcelSidebar(QFrame):
     def __init__(self, playlist, add_playlist_button):
         super().__init__()
@@ -892,6 +1114,7 @@ class ExcelSidebar(QFrame):
         self.add_playlist_button = add_playlist_button
         self.column_separator = WorksheetEdge(self)
         self.column_separator.hide()
+        self.resize_handle = SidebarResizeHandle(self)
 
     def set_worksheet_grid(self, enabled, grid_color):
         self.setProperty("excelCells", enabled)
@@ -899,10 +1122,12 @@ class ExcelSidebar(QFrame):
         self.column_separator.setProperty("gridColor", grid_color)
         self.column_separator.setVisible(enabled)
         self.column_separator.raise_()
+        self.resize_handle.raise_()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.column_separator.setGeometry(self.width() - 1, 0, 1, self.height())
+        self.resize_handle.setGeometry(self.width() - 5, 0, 5, self.height())
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -945,7 +1170,7 @@ class ExcelControlBorders(QWidget):
         self.hide()
 
     def _on_focus_changed(self, _old, _new):
-        if self.settings_viewport.isVisible():
+        if isValid(self.settings_viewport) and self.settings_viewport.isVisible():
             self.update()
 
     def eventFilter(self, watched, event):
@@ -1235,22 +1460,114 @@ class WorksheetScrollMixin:
             bar.setSliderPosition(bar.value() - height)
 
 
+class MenuHoverItemDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        option = QStyleOptionViewItem(option)
+        option.state &= ~QStyle.StateFlag.State_MouseOver
+        if self.parent().row_highlighted(index):
+            option.state |= QStyle.StateFlag.State_MouseOver
+        super().paint(painter, option, index)
+
+
 class SmoothScrollListWidget(WorksheetScrollMixin, QListWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, item_delegate=MenuHoverItemDelegate):
         super().__init__(parent)
+        self._menu_index = QPersistentModelIndex()
+        self.pointer_rows = ListPointerState(self)
+        self.setItemDelegate(item_delegate(self))
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._scroll_animation = _make_scroll_animation(self)
         self.verticalScrollBar().valueChanged.connect(self._align_worksheet_scroll)
         self.verticalScrollBar().actionTriggered.connect(self._move_worksheet_row)
+
+    def row_highlighted(self, index):
+        if self._menu_index.isValid():
+            return self._menu_index == index
+        return self.pointer_rows.index == index
+
+    def exec_item_menu(self, menu, item, position, *, row_widget=None):
+        viewport = self.viewport()
+        if row_widget is None:
+            self._menu_index = QPersistentModelIndex(self.indexFromItem(item))
+            viewport.update()
+        else:
+            row_widget.set_menu_highlight(True)
+        try:
+            return menu.exec(viewport.mapToGlobal(position))
+        finally:
+            menu.deleteLater()
+            self._menu_index = QPersistentModelIndex()
+            if row_widget is not None and isValid(row_widget):
+                row_widget.set_menu_highlight(False)
+            if isValid(viewport):
+                viewport.update()
 
     def wheelEvent(self, event):
         if not _smooth_wheel_scroll(self, event):
             super().wheelEvent(event)
 
 
+class SubscriptionListWidget(SmoothScrollListWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        viewport = self.viewport()
+        painter = QPainter(viewport)
+        grid = WorksheetGridPen(painter, QColor(self.property("gridColor")))
+        dirty = event.rect()
+        empty_cells = QRegion(viewport.rect())
+        excel = self.property("excelCells")
+        first = max(0, self.indexAt(QPoint(1, 0)).row())
+        for index in range(first, self.count()):
+            rect = self.visualItemRect(self.item(index))
+            if rect.top() > dirty.bottom():
+                break
+            if excel:
+                empty_cells -= QRegion(rect)
+            grid.horizontal(rect.bottom() + 1, rect.left(), rect.right() + 1)
+        if excel:
+            _paint_empty_worksheet_grid(self, painter, empty_cells)
+            painter.setClipping(False)
+            grid.vertical(viewport.width(), 0, viewport.height())
+        painter.end()
+
+    def _set_keyboard_highlight(self, enabled: bool):
+        if bool(self.property("keyboardHighlight")) != enabled:
+            self.setProperty("keyboardHighlight", enabled)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.viewport().update()
+
+    def focusInEvent(self, event):
+        self._set_keyboard_highlight(event.reason() in (
+            Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
+        ))
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self._set_keyboard_highlight(False)
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        self._set_keyboard_highlight(True)
+        super().keyPressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        self._set_keyboard_highlight(False)
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        self._set_keyboard_highlight(False)
+        super().mousePressEvent(event)
+
+
 class ExcelDetailListWidget(SmoothScrollListWidget):
     def __init__(self):
         super().__init__()
+        self.rendered_pages = None
         self.left_border = WorksheetEdge(self)
         self.left_border.hide()
 
@@ -1294,15 +1611,24 @@ class ExcelLibraryListWidget(SmoothScrollListWidget):
     active_track_id = None
 
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, item_delegate=LibraryTrackDelegate)
         self._cover_cache: OrderedDict[str, QPixmap] = OrderedDict()
-        self.setItemDelegate(LibraryTrackDelegate(self))
         self.setUniformItemSizes(True)
 
     def set_active_track(self, track_id):
         if track_id != self.active_track_id:
             self.active_track_id = track_id
             self.viewport().update()
+
+    def uploader_at(self, position):
+        item = self.itemAt(position)
+        if item is not None:
+            rect = self.visualItemRect(item)
+            column = (_worksheet_library_metadata(rect)[1] if self.property("excelCells")
+                      else _library_columns(rect)[2])
+            if column.contains(position):
+                return item.data(Qt.ItemDataRole.UserRole)
+        return None
 
     def cover_pixmap(self, bvid: str):
         image = self._cover_cache.get(bvid)
@@ -1345,12 +1671,28 @@ class ExcelLibraryListWidget(SmoothScrollListWidget):
 def _library_columns(rect: QRect):
     left = rect.left() + 66
     right = rect.right() - ExcelLibraryListWidget.menu_width
-    artist = left + (right - left) * 3 // 5
     duration = right - 62
+    space = max(0, duration - left)
+    artist = left + space * 52 // 100
+    uploader = left + space * 76 // 100
     return (
         QRect(left, rect.top(), max(0, artist - left - 12), rect.height()),
-        QRect(artist, rect.top(), max(0, duration - artist - 12), rect.height()),
+        QRect(artist, rect.top(), max(0, uploader - artist - 8), rect.height()),
+        QRect(uploader, rect.top(), max(0, duration - uploader - 8), rect.height()),
         QRect(duration, rect.top(), 62, rect.height()),
+    )
+
+
+def _worksheet_library_metadata(rect: QRect):
+    height = ExcelSheetStack.cell_height
+    top = rect.top() + (rect.height() - 2 * height) // 2 + height
+    left = rect.left() + 4
+    duration = rect.right() - 65
+    uploader = left + max(0, duration - left) * 55 // 100
+    return (
+        QRect(left, top, max(0, uploader - left), height),
+        QRect(uploader, top, max(0, duration - uploader - 8), height),
+        QRect(duration, top, 62, height),
     )
 
 
@@ -1368,7 +1710,7 @@ class LibraryColumnHeader(QWidget):
         painter.drawLine(viewport.left(), self.height() - 1, viewport.right(), self.height() - 1)
         painter.setPen(palette.placeholderText().color())
         rect = QRect(viewport.left(), 0, viewport.width(), self.height())
-        for label, column in zip(("标题", "歌手", "时长"), _library_columns(rect)):
+        for label, column in zip(("标题", "歌手", "UP", "时长"), _library_columns(rect)):
             align = Qt.AlignmentFlag.AlignRight if label == "时长" else Qt.AlignmentFlag.AlignLeft
             painter.drawText(column, align | Qt.AlignmentFlag.AlignVCenter, label)
         painter.end()
@@ -1385,15 +1727,16 @@ class LibraryTrackDelegate(QStyledItemDelegate):
         track = index.data(Qt.ItemDataRole.UserRole)
         rect = option.rect
         palette = option.palette
+        hovered = listing.row_highlighted(index)
         excel = listing.property("excelCells")
         if not excel:
-            self._paint_player_row(painter, option, track)
+            self._paint_player_row(painter, option, track, hovered)
             return
 
         painter.save()
         painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
         painter.fillRect(rect, QColor(listing.property("sheetColor")))
-        if option.state & QStyle.StateFlag.State_MouseOver:
+        if hovered:
             painter.fillRect(rect, listing.property("rowHoverColor"))
         grid = WorksheetGridPen(painter, QColor(listing.property("gridColor")))
         grid.vertical(rect.right() + 1, rect.top(), rect.bottom() + 1)
@@ -1406,20 +1749,26 @@ class LibraryTrackDelegate(QStyledItemDelegate):
         line_height = ExcelSheetStack.cell_height
         text_rect = QRect(rect.left() + 4, rect.top() + (rect.height() - 2 * line_height) // 2,
                           max(0, rect.width() - 5), line_height)
-        subtitle = "  ·  ".join(filter(None, (track.display_artist, track.duration)))
         title_font = QFont(option.font)
         title_font.setWeight(QFont.Weight.DemiBold)
         alignment = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        for text, font, color in ((track.title, title_font, palette.text().color()),
-                                  (subtitle, option.font, palette.placeholderText().color())):
-            painter.setFont(font)
-            painter.setPen(color)
-            elided = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, text_rect.width())
-            painter.drawText(text_rect, alignment, elided)
-            text_rect.translate(0, line_height)
+        painter.setFont(title_font)
+        painter.setPen(palette.text().color())
+        painter.drawText(text_rect, alignment, QFontMetrics(title_font).elidedText(
+            track.title, Qt.TextElideMode.ElideRight, text_rect.width(),
+        ))
+        self._paint_metadata(painter, option, track, _worksheet_library_metadata(rect))
         painter.restore()
 
-    def _paint_player_row(self, painter, option, track):
+    def _paint_metadata(self, painter, option, track, columns):
+        painter.setFont(option.font)
+        painter.setPen(option.palette.placeholderText().color())
+        positions = (Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignRight)
+        for text, column, align in zip((track.display_artist, track.author or "未知", track.duration), columns, positions):
+            elided = option.fontMetrics.elidedText(text, Qt.TextElideMode.ElideRight, column.width())
+            painter.drawText(column, align | Qt.AlignmentFlag.AlignVCenter, elided)
+
+    def _paint_player_row(self, painter, option, track, hovered):
         listing = self.parent()
         rect = option.rect
         palette = option.palette
@@ -1428,10 +1777,10 @@ class LibraryTrackDelegate(QStyledItemDelegate):
         painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
         if active:
             painter.fillRect(rect, listing.property("activeRowColor"))
-        elif option.state & QStyle.StateFlag.State_MouseOver:
+        elif hovered:
             painter.fillRect(rect, listing.property("rowHoverColor"))
-        painter.setPen(QColor(listing.property("gridColor")))
-        painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+        grid = WorksheetGridPen(painter, QColor(listing.property("gridColor")))
+        grid.horizontal(rect.bottom() + 1, rect.left(), rect.right() + 1)
         if active:
             painter.fillRect(QRect(rect.left(), rect.top() + 1, 3, rect.height() - 2), palette.highlight())
 
@@ -1454,14 +1803,12 @@ class LibraryTrackDelegate(QStyledItemDelegate):
 
         title_font = QFont(option.font)
         title_font.setWeight(QFont.Weight.DemiBold)
-        labels = (track.title, track.display_artist, track.duration)
-        for index, (label, column) in enumerate(zip(labels, _library_columns(rect))):
-            font = title_font if index == 0 else option.font
-            painter.setFont(font)
-            painter.setPen(palette.text().color() if index == 0 else palette.placeholderText().color())
-            elided = QFontMetrics(font).elidedText(label, Qt.TextElideMode.ElideRight, column.width())
-            align = Qt.AlignmentFlag.AlignRight if index == 2 else Qt.AlignmentFlag.AlignLeft
-            painter.drawText(column, align | Qt.AlignmentFlag.AlignVCenter, elided)
+        title, *metadata = _library_columns(rect)
+        painter.setFont(title_font)
+        painter.setPen(palette.text().color())
+        elided = QFontMetrics(title_font).elidedText(track.title, Qt.TextElideMode.ElideRight, title.width())
+        painter.drawText(title, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+        self._paint_metadata(painter, option, track, metadata)
         menu = QRect(rect.right() - listing.menu_width + 1, rect.top(), listing.menu_width, rect.height())
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(palette.placeholderText())
@@ -1502,15 +1849,8 @@ class ExcelSearchListWidget(SmoothScrollListWidget):
             else:
                 markers.append((rect, item.text()))
         painter = QPainter(viewport)
-        painter.setClipRegion(region)
-        painter.fillRect(viewport.rect(), QColor(self.property("sheetColor")))
-        grid = WorksheetGridPen(painter, QColor(self.property("gridColor")))
+        grid = _paint_empty_worksheet_grid(self, painter, region)
         columns = self.property("worksheetColumns") or ()
-        for x in columns:
-            grid.vertical(x + 1, 0, viewport.height())
-        height = ExcelSheetStack.cell_height
-        for y in range(height - 1, viewport.height(), height):
-            grid.horizontal(y + 1, 0, viewport.width())
         for rect, text in markers:
             grid.horizontal(rect.bottom() + 1, rect.left(), rect.right() + 1)
             painter.setPen(QColor(self.property("textColor")))
@@ -1553,15 +1893,16 @@ class SearchResultDetails(QWidget):
 class SearchResultContainer(QWidget):
     """Keep a full-width separator above the following result, including blank cells."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, row_divider=False):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.row_divider = row_divider
         self.bottom_border = WorksheetEdge(self, horizontal=True)
         self.bottom_border.hide()
 
     def set_excel(self, excel, grid_color):
         self.findChild(SearchResultRow).set_excel(excel, grid_color)
-        self.bottom_border.setVisible(excel)
+        self.bottom_border.setVisible(excel or self.row_divider)
         self.bottom_border.setProperty("gridColor", grid_color)
         self.bottom_border.update()
         for panel in self.findChildren(SearchResultDetails):
@@ -1584,15 +1925,24 @@ class SearchResultContainer(QWidget):
 class SearchResultRow(QFrame):
     """Switch between a normal result card and two merged spreadsheet cells."""
 
-    def bind_controls(self, reference, cover, title, metadata, badge, indicator, button, panel):
+    cover_sizes = (QSize(104, 58), QSize(92, 52))
+
+    def __init__(self, parent=None, *, show_excel_add_button=True):
+        super().__init__(parent)
+        self._show_excel_add_button = show_excel_add_button
+
+    def set_menu_highlight(self, enabled):
+        self.setProperty("menuHighlight", enabled)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+
+    def bind_controls(self, reference, cover, title, metadata, badge, indicator, button, panel, metadata_layout):
         self.reference = reference
-        self._column_sync_timer = QTimer(self)
-        self._column_sync_timer.setSingleShot(True)
-        self._column_sync_timer.timeout.connect(self._sync_columns)
-        self.reference.installEventFilter(self)
         self.cover = cover
         self.title = title
         self.metadata = metadata
+        self.metadata_layout = metadata_layout
         self.badge = badge
         self.indicator = indicator
         self.button = button
@@ -1620,7 +1970,8 @@ class SearchResultRow(QFrame):
         self.setMinimumHeight(56 if excel else 0)
         self.setMaximumHeight(56 if excel else 16777215)
         self.metadata.setVisible(not excel)
-        self.button.show()
+        self.metadata_layout.setContentsMargins(4 if excel else 0, 0, 0, 0)
+        self.button.setVisible(not excel or self._show_excel_add_button)
         self.button.setSizePolicy(QSizePolicy.Policy.Minimum,
                                   QSizePolicy.Policy.Expanding if excel else QSizePolicy.Policy.Fixed)
         if not excel:
@@ -1631,7 +1982,13 @@ class SearchResultRow(QFrame):
         self.title.setWordWrap(not excel)
         self.title.setContentsMargins(4 if excel else 0, 0, 4 if excel else 0, 0)
         self.title.setStyleSheet("font-weight: 400;" if excel else "font-weight: 600;")
-        self.cover.setFixedSize(92 if excel else 104, 52 if excel else 58)
+        size = self.cover_sizes[int(excel)]
+        if self.cover.size() != size:
+            self.cover.setFixedSize(size)
+            source = getattr(self.cover, "source_pixmap", None)
+            if source is not None:
+                self.cover.setPixmap(source.scaled(size, Qt.AspectRatioMode.KeepAspectRatio,
+                                                   Qt.TransformationMode.SmoothTransformation))
         color = grid_color if excel else None
         self.cover_cell.setProperty("gridColor", color)
         self.row_divider.setProperty("gridColor", color)
@@ -1649,13 +2006,6 @@ class SearchResultRow(QFrame):
         self.row_divider.setGeometry(0, self.height() - 1, self.width(), 1)
         self.row_divider.raise_()
 
-    def eventFilter(self, watched, event):
-        if watched is self.reference and event.type() in (
-                QEvent.Type.Resize, QEvent.Type.LayoutRequest, QEvent.Type.Show):
-            # Grid column widths settle after the viewport's resize event.
-            self._column_sync_timer.start(0)
-        return super().eventFilter(watched, event)
-
     def _sync_columns(self):
         grid = self.reference.layout()
         width = grid.cellRect(0, 2).left() if self.excel else 104
@@ -1663,22 +2013,21 @@ class SearchResultRow(QFrame):
             width = self.reference.width() // 6
         self.cover_cell.setFixedWidth(width)
         if self.excel:
-            # Anchor the button to the last two content columns. The list's
-            # viewport can be narrower when its vertical scrollbar is visible.
-            cell = grid.cellRect(1, 10)
-            left = self.mapFrom(self.reference, QPoint(cell.left() - 1, 0)).x()
-            self.button.setFixedWidth(max(1, self.contentsRect().right() - left + 1))
+            if self._show_excel_add_button:
+                # Keep the button at the last two columns when the list has a scrollbar.
+                cell = grid.cellRect(1, 10)
+                left = self.mapFrom(self.reference, QPoint(cell.left() - 1, 0)).x()
+                self.button.setFixedWidth(max(1, self.contentsRect().right() - left + 1))
+        panel_layout = self.panel.layout()
+        if panel_layout is None:
+            return
+        if self.excel:
             self.panel.setProperty("coverColumnDivider", grid.cellRect(0, 1).left() - 1)
         # Both borders must occupy the same pixel, rather than drawing the
         # details border one pixel to the right of the cover cell's border.
         left = self.x() + self.contentsRect().left() + width - 1 if self.excel else 144
-        self.panel.layout().setContentsMargins(left, 0,
-                                              0 if self.excel else 8, 0 if self.excel else 8)
+        panel_layout.setContentsMargins(left, 0, 0 if self.excel else 8, 0 if self.excel else 8)
         self.panel.update()
-        source = getattr(self.cover, "source_pixmap", None)
-        if source is not None:
-            self.cover.setPixmap(source.scaled(self.cover.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                                              Qt.TransformationMode.SmoothTransformation))
 
 
 class SmoothScrollArea(WorksheetScrollMixin, QScrollArea):
