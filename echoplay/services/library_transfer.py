@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from echoplay.models import Track
-from echoplay.storage import LibraryStore
+from echoplay.storage import COLLECTION_ORDER_SQL, LibraryStore
 
 
 FORMAT = "echoplay-library"
@@ -36,7 +36,8 @@ def _snapshot(connection) -> dict:
     data = {}
     for table, names in TABLES.items():
         columns = names.split()
-        rows = connection.execute(f"SELECT {', '.join(columns)} FROM {table} ORDER BY rowid").fetchall()
+        order = COLLECTION_ORDER_SQL if table in ("playlists", "favorite_folders") else "rowid"
+        rows = connection.execute(f"SELECT {', '.join(columns)} FROM {table} ORDER BY {order}").fetchall()
         if "payload" in columns:
             rows = [(*row[:-1], json.loads(row[-1])) for row in rows]
         data[table] = {"columns": columns, "rows": rows}

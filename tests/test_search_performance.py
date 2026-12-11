@@ -311,6 +311,25 @@ class SearchServicePerformanceTests(unittest.TestCase):
             self.assertIsNone(api.cached_cover(failed.cover_url))
 
 
+    def test_subscription_poll_counts_distinct_new_uploads_and_respects_rate_limits(self):
+        track = Track("BVnew", "One", "Author", "03:00", "", "", published_at=120)
+        other = replace(track, bvid="BVother", published_at=101)
+        old = replace(track, bvid="BVold", published_at=100)
+        pages = [api.SearchResults([track, other], has_more=True),
+                 api.SearchResults([other, old], has_more=True),
+                 api.BilibiliError(api.SEARCH_RATE_LIMIT_MESSAGE)]
+        report = Mock()
+        cancelled = Mock()
+        cancelled.is_set.return_value = False
+        cancelled.wait.return_value = False
+        with patch.object(api, "fetch_creator_videos", side_effect=pages) as fetch:
+            api.check_creator_updates([(42, "First", 100), (97, "Second", 100), (99, "Third", 100)],
+                                      {}, cancelled, report)
+        report.assert_called_once_with((42, 100, 2))
+        self.assertEqual([call.args[:3] for call in fetch.call_args_list], [(42, 1, "pubdate"), (42, 2, "pubdate"),
+                                                                          (97, 1, "pubdate")])
+
+
 class SearchQueuePerformanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
@@ -584,6 +603,56 @@ class SearchQueuePerformanceTests(unittest.TestCase):
             QTest.mouseClick(window.subscription_list.viewport(), Qt.MouseButton.LeftButton,
                              pos=window.subscription_list.visualItemRect(item).center())
             self.assertIs(window.page_stack.currentWidget(), window.creator_tab)
+
+    def test_subscription_badges_update_and_clear_individually_after_viewing(self):
+        window = self.window
+        creators = (CreatorSubscription(42, "First"), CreatorSubscription(97, "Second"))
+        for creator in creators:
+            window.store.set_creator_subscription(creator, True)
+        since = {uploader_id: cutoff for uploader_id, _, cutoff in window.store.subscription_update_targets()}
+        video = Track("BVnew", "New video", "First", "03:00", "", "", published_at=since[42] + 1)
+
+        def badge_for(uploader_id):
+            row = window.subscription_list.itemWidget(window._subscription_rows[uploader_id])
+            return row.findChild(QLabel, "subscriptionUpdateBadge")
+
+        with patch.object(window, "_start_worker") as start:
+            window.show()
+            window._check_subscription_updates()
+            worker = start.call_args.args[0]
+            self.assertIs(worker.function, api.check_creator_updates)
+            with patch.object(api, "fetch_creator_videos", side_effect=[
+                api.SearchResults([video, replace(video, bvid="BVsecond")], has_more=False),
+                api.SearchResults([replace(video, published_at=since[97] + 1)], has_more=False),
+            ]):
+                worker.run()
+            self.app.processEvents()
+            self.assertEqual(window.subscriptions_nav_badge.text(), "3")
+            self.assertEqual(LibraryStore(window.store.path).subscription_update_counts(), {42: 2, 97: 1})
+            window.subscriptions_nav_button.click()
+            self.assertEqual(badge_for(42).text(), "2")
+            self.assertEqual(badge_for(97).text(), "1")
+            for skin in ("default", "excel"):
+                window._set_skin(skin)
+                for theme, fill in (("light", "#dc333e"), ("dark", "#c75514")):
+                    window._set_theme(theme)
+                    self.app.processEvents()
+                    badge = badge_for(42)
+                    for widget in (badge, window.subscriptions_nav_badge):
+                        self.assertTrue(widget.isVisible())
+                        self.assertEqual(widget.width(), widget.height())
+                        image = widget.grab().toImage()
+                        self.assertEqual(image.pixelColor(image.width() // 2, 4).name(), fill)
+
+            with patch("echoplay.ui.main_window.time", return_value=since[42] + 60):
+                window._open_subscribed_creator(window._subscription_rows[42])
+            self.assertEqual(window.subscriptions_nav_badge.text(), "3")
+            window._creator_videos_loaded(window._creator_generation, 1, api.SearchResults([video], has_more=False))
+            self.assertFalse(window.store.set_subscription_update_count(42, since[42], 2))
+            self.assertEqual(window.subscriptions_nav_badge.text(), "1")
+            window.subscriptions_nav_button.click()
+            self.assertTrue(badge_for(42).isHidden())
+            self.assertEqual(badge_for(97).text(), "1")
 
     def test_subscription_rows_drop_native_focus_outline_and_keep_keyboard_navigation(self):
         window = self.window

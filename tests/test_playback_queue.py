@@ -265,7 +265,7 @@ class PlaybackQueueTests(unittest.TestCase):
         searched = Track("BVsearch", "Search result", "Artist", "3:00", "", "")
         self.window._request_play_track(searched, record_history=True)
         self.window.pending_play_id = None
-        self.window.playback_order_buttons["单曲循环"].click()
+        self.window.repeat_button.click()
         self.open_queue()
         self.start_worker.reset_mock()
         self.double_click_queue_row(0)
@@ -318,7 +318,7 @@ class PlaybackQueueTests(unittest.TestCase):
         self.start_worker.reset_mock()
         self.window._append_search_results([result], 0)
         item = self.window.results.item(0)
-        self.window.playback_order_buttons["随机播放"].click()
+        self.window.shuffle_button.click()
         self.double_click_search_result(item)
         self.open_queue()
         self.assertEqual(self.window.current_track, result)
@@ -370,7 +370,7 @@ class PlaybackQueueTests(unittest.TestCase):
         self.open_queue()
         self.assertEqual(self.window.current_track, single)
         for mode in ("列表循环", "随机播放"):
-            self.window.playback_order_buttons[mode].click()
+            self.window._set_playback_order(mode)
             self.assertEqual(self.popup.mode_label.text(), "单曲循环")
             self.assertEqual(self.queued_titles(), ["Single"])
             self.assertEqual(self.popup.tracks.item(0).text(), "Single")
@@ -379,7 +379,8 @@ class PlaybackQueueTests(unittest.TestCase):
             self.start_worker.assert_called_once()
             self.assertEqual(self.start_worker.call_args.args[0].args[0], single)
             self.assertEqual(self.window.current_track, single)
-            self.assertTrue(self.window.playback_order_buttons[mode].isChecked())
+            self.assertEqual(self.window.shuffle_button.isChecked(), mode == "随机播放")
+            self.assertEqual(self.window.repeat_button.isChecked(), mode == "列表循环")
         self.double_click_queue_row(0)
         self.assertEqual(self.queued_titles(), ["Single"])
         self.play(self.songs[0])
@@ -415,7 +416,7 @@ class PlaybackQueueTests(unittest.TestCase):
         part_list.itemDoubleClicked.emit(part_list.item(0))
         self.assertEqual(self.window.current_track, pages[0])
         with patch("echoplay.ui.main_window.shuffle", side_effect=lambda ids: ids.reverse()):
-            self.window.playback_order_buttons["随机播放"].click()
+            self.window.shuffle_button.click()
             self.assertEqual(self.popup.mode_label.text(), "随机播放")
             self.assertEqual(self.queued_titles(), ["P3", "P2"])
             self.finish_current_track()
@@ -428,7 +429,7 @@ class PlaybackQueueTests(unittest.TestCase):
         self.window.sidebar_history_button.click()
         item = self.window.history_results.item(0)
         self.window._search_result_pages_prefetched(item, [track])
-        self.window.playback_order_buttons["随机播放"].click()
+        self.window.shuffle_button.click()
         self.double_click_result(item)
         self.open_queue()
         self.assertEqual(self.popup.mode_label.text(), "单曲循环")
@@ -444,8 +445,10 @@ class PlaybackQueueTests(unittest.TestCase):
                 self.window._set_theme(theme)
                 self.app.processEvents()
                 button = self.window.playback_queue_button
-                shuffle_button = self.window.playback_order_buttons["随机播放"]
-                self.assertGreater(button.geometry().left(), shuffle_button.geometry().right())
+                shuffle_button = self.window.shuffle_button
+                rate_button = self.window.playback_speed_button
+                self.assertGreater(rate_button.geometry().left(), shuffle_button.geometry().right())
+                self.assertGreater(button.geometry().left(), rate_button.geometry().right())
                 self.assertEqual(button.geometry().center().y(), shuffle_button.geometry().center().y())
                 self.assertGreater(button.width(), shuffle_button.width())
                 if skin == "excel":
@@ -468,7 +471,7 @@ class PlaybackQueueTests(unittest.TestCase):
         self.assertEqual(self.queued_titles(), list("DABC"))
 
     def test_single_loop_shows_the_current_track_and_manual_next_still_advances(self):
-        self.window.playback_order_buttons["单曲循环"].click()
+        self.window.repeat_button.click()
         self.open_queue()
         self.assertEqual(self.queued_titles(), [])
         self.assertTrue(self.popup.empty_message.isVisible())
@@ -480,6 +483,33 @@ class PlaybackQueueTests(unittest.TestCase):
         self.window.play_next()
         self.assertEqual(self.window.current_track.title, "C")
         self.assertEqual(self.queued_titles(), ["C"])
+
+    def test_loop_shuffle_and_speed_controls(self):
+        window = self.window
+        window.repeat_button.click()
+        self.assertEqual(window._selected_playback_order(), "单曲循环")
+        window.shuffle_button.click()
+        self.assertEqual(window._selected_playback_order(), "随机播放")
+        self.assertFalse(window.repeat_button.isChecked())
+        window.repeat_button.click()
+        self.assertEqual(window._selected_playback_order(), "单曲循环")
+        window.repeat_button.click()
+        self.assertEqual(window._selected_playback_order(), "列表循环")
+        for skin in ("default", "excel"):
+            window._set_skin(skin)
+            self.app.processEvents()
+            button = window.playback_speed_button
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+            self.assertTrue(window.playback_rate_menu.isVisible())
+            self.assertEqual([action.text() for action in window.playback_rate_menu.actions()],
+                             ["2.5×", "2×", "1.75×", "1.5×", "1.25×", "1×"])
+            window.playback_rate_actions[2.5].trigger()
+            window.playback_rate_menu.hide()
+            self.assertEqual(button.text(), "2.5×")
+            self.assertEqual(window.media_player.playbackRate(), 2.5)
+            self.assertEqual(window.settings.value("playback/rate", type=float), 2.5)
+            self.assertEqual([rate for rate, action in window.playback_rate_actions.items() if action.isChecked()], [2.5])
 
     def test_list_loop_uses_the_full_playlist_even_when_the_library_view_is_filtered(self):
         self.select_new_playlist("First", [self.songs[1], self.songs[3]])
@@ -514,7 +544,7 @@ class PlaybackQueueTests(unittest.TestCase):
         self.window.library_filter.setText("B")
         self.window.refresh_library()
         self.play(self.songs[1])
-        self.window.playback_order_buttons["随机播放"].click()
+        self.window.shuffle_button.click()
         self.select_new_playlist("Browsing", [self.songs[2]])
         with patch("echoplay.ui.main_window.shuffle", side_effect=lambda ids: ids.reverse()):
             self.open_queue()
@@ -539,7 +569,7 @@ class PlaybackQueueTests(unittest.TestCase):
 
     def test_shuffle_uses_the_same_upcoming_order_and_refreshes_on_playlist_changes(self):
         self.play(self.songs[1])
-        self.window.playback_order_buttons["随机播放"].click()
+        self.window.shuffle_button.click()
         with patch("echoplay.ui.main_window.shuffle", side_effect=lambda ids: ids.reverse()) as shuffle:
             self.open_queue()
             self.assertEqual(self.queued_titles(), list("DCA"))
@@ -563,7 +593,7 @@ class PlaybackQueueTests(unittest.TestCase):
 
     def test_shuffle_double_click_keeps_only_the_songs_below_the_selected_row(self):
         self.play(self.songs[1])
-        self.window.playback_order_buttons["随机播放"].click()
+        self.window.shuffle_button.click()
         with patch("echoplay.ui.main_window.shuffle", side_effect=lambda ids: ids.reverse()) as shuffle:
             self.open_queue()
             self.assertEqual(self.queued_titles(), list("DCA"))

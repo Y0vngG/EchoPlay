@@ -18,6 +18,7 @@ from PySide6.QtCore import (
     QPropertyAnimation,
     Qt,
     QTimer,
+    QVariantAnimation,
     Property,
     Signal,
 )
@@ -515,11 +516,10 @@ class _DialogControlOutline(QWidget):
 class ControlAppearance(QObject):
     """Keep text cursors and dialog outlines consistent across skins."""
 
-    _cursor_entry_events = frozenset((
-        QEvent.Type.Enter, QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
-    ))
-    _cursor_events = _cursor_entry_events | {
-        QEvent.Type.Show, QEvent.Type.EnabledChange, QEvent.Type.ReadOnlyChange, QEvent.Type.CursorChange,
+    _cursor_mouse_events = {QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease}
+    _cursor_events = _cursor_mouse_events | {
+        QEvent.Type.Enter, QEvent.Type.FocusIn, QEvent.Type.Show, QEvent.Type.EnabledChange,
+        QEvent.Type.ReadOnlyChange, QEvent.Type.CursorChange,
     }
 
     def _update_text_cursor(self, widget, *, reapply=False):
@@ -535,7 +535,11 @@ class ControlAppearance(QObject):
     def eventFilter(self, watched, event):
         kind = event.type()
         if kind in self._cursor_events:
-            self._update_text_cursor(watched, reapply=kind in self._cursor_entry_events)
+            reapply = kind == QEvent.Type.Enter or (
+                kind in self._cursor_mouse_events and isinstance(watched, QWidget)
+                and watched.rect().contains(event.position().toPoint())
+            )
+            self._update_text_cursor(watched, reapply=reapply)
         if (kind == QEvent.Type.Show and isinstance(watched, QDialog)
                 and _outline_theme_window(watched) is self.parent()):
             for control in (*watched.findChildren(QPushButton), *watched.findChildren(QLineEdit),
@@ -1621,6 +1625,234 @@ class SmoothScrollListWidget(WorksheetScrollMixin, QListWidget):
     def wheelEvent(self, event):
         if not _smooth_wheel_scroll(self, event):
             super().wheelEvent(event)
+
+
+class _LibraryCollectionDelegate(MenuHoverItemDelegate):
+    def paint(self, painter, option, index):
+        listing = self.parent()
+        if listing._drop_row is None or not listing._drag_item.isValid() or index.row() == 0:
+            super().paint(painter, option, index)
+
+    def paint_drag_row(self, painter, option, index):
+        QStyledItemDelegate.paint(self, painter, option, index)
+
+
+class LibraryCollectionList(SmoothScrollListWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent, item_delegate=_LibraryCollectionDelegate)
+        self._drag_item = QPersistentModelIndex()
+        self._drag_start = QPoint()
+        self._drag_point = QPoint()
+        self._drag_offset = 0
+        self._drop_row = None
+        self._offsets_from = {}
+        self._offsets_to = {}
+        self._row_animation = QVariantAnimation(self, duration=145)
+        self._row_animation.setStartValue(0.0)
+        self._row_animation.setEndValue(1.0)
+        self._row_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._row_animation.valueChanged.connect(lambda _: self.viewport().update())
+        self._drag_scroll = QTimer(self, interval=90)
+        self._drag_scroll.timeout.connect(self._scroll_while_dragging)
+
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_item = QPersistentModelIndex()
+            self._drag_start = event.position().toPoint()
+            item = self.indexAt(self._drag_start)
+            if item.isValid() and item.row() > 0 and item.flags() & Qt.ItemFlag.ItemIsDragEnabled:
+                self._drag_item = QPersistentModelIndex(item)
+                self._drag_offset = self._drag_start.y() - self.visualRect(item).top()
+
+    def mouseMoveEvent(self, event):
+        point = event.position().toPoint()
+        if (not self._drag_item.isValid() or not event.buttons() & Qt.MouseButton.LeftButton
+                or (self._drop_row is None and (point - self._drag_start).manhattanLength()
+                    < QApplication.startDragDistance())):
+            super().mouseMoveEvent(event)
+            return
+        self._drag_point = point
+        self._update_drop_row()
+        if not self._drag_scroll.isActive():
+            self._drag_scroll.start()
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+
+        source = self._drag_item.row()
+        point = event.position().toPoint()
+        inside = self.viewport().rect().contains(point)
+        if source > 0 and self._drop_row is not None and inside:
+            self._drag_point = point
+            self._update_drop_row()
+        target = self._drop_row
+        self._clear_drag()
+        if target is None:
+            super().mouseReleaseEvent(event)
+            return
+        if source > 0 and inside and target not in (source, source + 1):
+            self.model().moveRow(QModelIndex(), source, QModelIndex(), target)
+        event.accept()
+
+    def _clear_drag(self):
+        self._drag_item = QPersistentModelIndex()
+        self._drop_row = None
+        self._drag_scroll.stop()
+        self._row_animation.stop()
+        self._offsets_from.clear()
+        self._offsets_to.clear()
+        self.viewport().update()
+
+    def _drag_area(self):
+        area = self.viewport().rect()
+        area.setTop(max(area.top(), self.visualItemRect(self.item(0)).bottom() + 1))
+        return area
+
+    def _floating_rect(self, area):
+        rect = self.visualItemRect(self.item(self._drag_item.row()))
+        rect.setLeft(area.left())
+        rect.setRight(area.right())
+        rect.setHeight(min(area.height(), rect.height()))
+        top_limit = area.bottom() - rect.height() + 1
+        rect.moveTop(max(area.top(), min(self._drag_point.y() - self._drag_offset, top_limit)))
+        return rect
+
+    def _update_drop_row(self):
+        area = self._drag_area()
+        if area.isEmpty():
+            return
+        lifted = self._floating_rect(area)
+        y = lifted.center().y()
+        if lifted.top() == area.top():
+            y = area.top()
+        elif lifted.bottom() == area.bottom():
+            y = area.bottom()
+        index = self.indexAt(QPoint(area.center().x(), y))
+        if index.isValid():
+            below = y > self.visualRect(index).center().y()
+            target = max(1, index.row() + below)
+        else:
+            target = self.count()
+        if target != self._drop_row:
+            self._animate_gap(target)
+        self.viewport().update()
+
+    def _offset_for_row(self, row):
+        start = self._offsets_from.get(row, 0)
+        end = self._offsets_to.get(row, 0)
+        return start + (end - start) * self._row_animation.currentValue()
+
+    def _animate_gap(self, target):
+        source = self._drag_item.row()
+        height = self.sizeHintForRow(source)
+        old_rows = self._offsets_from.keys() | self._offsets_to.keys()
+        self._offsets_from = {row: offset for row in old_rows if (offset := self._offset_for_row(row))}
+        self._row_animation.stop()
+        self._drop_row = target
+        if target <= source:
+            self._offsets_to = dict.fromkeys(range(target, source), height)
+        else:
+            self._offsets_to = dict.fromkeys(range(source + 1, target), -height)
+        self._row_animation.start()
+
+    def _scroll_while_dragging(self):
+        if (not self._drag_item.isValid() or not self.isVisible()
+                or not QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
+            self._clear_drag()
+            return
+        if not self.viewport().rect().contains(self._drag_point):
+            return
+        y = self._drag_point.y()
+        margin = 12
+        direction = -1 if y < margin else 1 if y >= self.viewport().height() - margin else 0
+        if direction:
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.value() + direction * self.sizeHintForRow(0))
+            self._update_drop_row()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._drop_row is None or not self._drag_item.isValid():
+            return
+        area = self._drag_area()
+        if area.isEmpty():
+            return
+        source = self._drag_item.row()
+        first = self.visualItemRect(self.item(0))
+        height = max(1, first.height())
+        start = max(1, (area.top() - first.top()) // height - 1)
+        end = min(self.count(), (area.bottom() - first.top()) // height + 3)
+
+        painter = QPainter(self.viewport())
+        painter.setClipRect(area)
+        option = QStyleOptionViewItem()
+        self.initViewItemOption(option)
+        option.state &= ~(QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_HasFocus)
+        for row in range(start, end):
+            if row != source:
+                item = self.item(row)
+                option.rect = self.visualItemRect(item).translated(0, round(self._offset_for_row(row)))
+                self.itemDelegate().paint_drag_row(painter, option, self.indexFromItem(item))
+        self._paint_lifted_row(painter, option, area, source)
+        painter.end()
+
+    def _paint_lifted_row(self, painter, option, area, source):
+        rect = self._floating_rect(area).adjusted(3, 1, -3, -1)
+        window = self.window()
+        radius = 0 if window.skin == "excel" else 6
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillPath(path.translated(0, 3), QColor(0, 0, 0, 34))
+        painter.fillPath(path.translated(0, 1), QColor(0, 0, 0, 24))
+        painter.fillPath(path, QColor(window._theme_colors()["badge"]))
+        painter.save()
+        painter.setClipPath(path, Qt.ClipOperation.IntersectClip)
+        option.rect = rect
+        option.state |= QStyle.StateFlag.State_Selected
+        self.itemDelegate().paint_drag_row(painter, option, self.indexFromItem(self.item(source)))
+        painter.restore()
+        painter.setPen(QPen(self.palette().highlight().color(), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
+
+class SubscriptionUpdateBadge(QLabel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("subscriptionUpdateBadge")
+        self._fill = QColor("#dc333e")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setFixedSize(22, 22)
+        self.hide()
+
+    def set_count(self, count: int, dark: bool):
+        self._fill = QColor("#c75514" if dark else "#dc333e")
+        self.setText(str(count) if count else "")
+        self.setToolTip(f"{count} 个新视频" if count else "")
+        self.setVisible(count > 0)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._fill)
+        painter.drawEllipse(QRectF(self.rect()))
+        font = self.font()
+        font.setPixelSize(12)
+        font.setWeight(QFont.Weight.DemiBold)
+        width = QFontMetrics(font).horizontalAdvance(self.text())
+        if width > self.width() - 4:
+            font.setPixelSize(max(1, font.pixelSize() * (self.width() - 4) // width))
+        painter.setFont(font)
+        painter.setPen(Qt.GlobalColor.white)
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
+        painter.end()
 
 
 class SubscriptionListWidget(SmoothScrollListWidget):

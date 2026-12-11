@@ -10,6 +10,7 @@ from echoplay.models import CreatorSubscription, Track
 
 SEARCH_HISTORY_LIMIT = 10
 PLAYBACK_HISTORY_LIMIT = 100
+COLLECTION_ORDER_SQL = "sort_order IS NULL, sort_order, id"
 
 
 _LIBRARY_SCHEMA = """CREATE TABLE library (
@@ -48,6 +49,8 @@ _LIBRARY_COLUMN_ADDITIONS = {
     "artist": "TEXT",
     "uploader_id": "INTEGER",
 }
+
+_SUBSCRIPTION_READ_TIME = "COALESCE(updates_seen_at, unixepoch(added_at), unixepoch('now'))"
 
 
 def _track_from_row(row) -> Track:
@@ -113,6 +116,10 @@ class LibraryStore:
                 connection.execute("ALTER TABLE creator_subscriptions ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
             if "followers" not in subscription_columns:
                 connection.execute("ALTER TABLE creator_subscriptions ADD COLUMN followers INTEGER")
+            if "updates_seen_at" not in subscription_columns:
+                connection.execute("ALTER TABLE creator_subscriptions ADD COLUMN updates_seen_at INTEGER")
+            if "unread_updates" not in subscription_columns:
+                connection.execute("ALTER TABLE creator_subscriptions ADD COLUMN unread_updates INTEGER NOT NULL DEFAULT 0")
             connection.execute("""CREATE TABLE IF NOT EXISTS playback_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 bvid TEXT NOT NULL,
@@ -154,6 +161,9 @@ class LibraryStore:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE
             )""")
+            for table in ("playlists", "favorite_folders"):
+                if not any(column[1] == "sort_order" for column in connection.execute(f"PRAGMA table_info({table})")):
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN sort_order INTEGER")
             connection.execute("""CREATE TABLE IF NOT EXISTS favorites (
                 bvid TEXT NOT NULL,
                 page_number INTEGER NOT NULL,
@@ -204,6 +214,36 @@ class LibraryStore:
             return connection.execute(
                 "SELECT 1 FROM creator_subscriptions WHERE uploader_id=?", (uploader_id,),
             ).fetchone() is not None
+
+    def subscription_update_targets(self) -> list[tuple[int, str, int]]:
+        with self._connect() as connection:
+            return connection.execute(
+                f"SELECT uploader_id, name, {_SUBSCRIPTION_READ_TIME} FROM creator_subscriptions ORDER BY uploader_id"
+            ).fetchall()
+
+    def subscription_update_counts(self) -> dict[int, int]:
+        with self._connect() as connection:
+            return dict(connection.execute(
+                "SELECT uploader_id, unread_updates FROM creator_subscriptions WHERE unread_updates > 0"
+            ))
+
+    def set_subscription_update_count(self, uploader_id: int, since: int, count: int) -> bool:
+        with self._connect() as connection:
+            result = connection.execute(
+                f"""UPDATE creator_subscriptions SET unread_updates = ?
+                    WHERE uploader_id = ? AND {_SUBSCRIPTION_READ_TIME} = ? AND unread_updates != ?""",
+                (count, uploader_id, since, count),
+            )
+            return bool(result.rowcount)
+
+    def mark_subscription_updates_seen(self, uploader_id: int, seen_at: int) -> bool:
+        with self._connect() as connection:
+            result = connection.execute(
+                f"""UPDATE creator_subscriptions SET updates_seen_at = ?, unread_updates = 0
+                    WHERE uploader_id = ? AND {_SUBSCRIPTION_READ_TIME} < ?""",
+                (seen_at, uploader_id, seen_at),
+            )
+            return bool(result.rowcount)
 
     def set_creator_subscription(self, creator: CreatorSubscription, subscribed: bool) -> None:
         with self._connect() as connection:
@@ -577,9 +617,22 @@ class LibraryStore:
         table = "favorite_folders" if favorites else "playlists"
         with self._connect() as connection:
             rows = connection.execute(
-                f"SELECT id, name FROM {table} ORDER BY id"
+                f"SELECT id, name FROM {table} ORDER BY {COLLECTION_ORDER_SQL}"
             ).fetchall()
         return [(int(playlist_id), name) for playlist_id, name in rows]
+
+    def reorder_playlists(self, playlist_ids: list[int], *, favorites: bool = False) -> bool:
+        table = "favorite_folders" if favorites else "playlists"
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = {row[0] for row in connection.execute(f"SELECT id FROM {table}")}
+            if len(playlist_ids) != len(existing) or set(playlist_ids) != existing:
+                return False
+            connection.executemany(
+                f"UPDATE {table} SET sort_order = ? WHERE id = ?",
+                enumerate(playlist_ids),
+            )
+            return True
 
     def rename_playlist(self, playlist_id: int, name: str, *, favorites: bool = False) -> None:
         name = name.strip()

@@ -554,6 +554,43 @@ def fetch_creator_videos(
     ), total=total)
 
 
+def check_creator_updates(targets, cookies, cancelled, report):
+    """Count public uploads since each subscription was last viewed."""
+    for uploader_id, author, since in targets:
+        if cancelled.is_set():
+            return
+        page = 1
+        checked = set()
+        unread = set()
+        try:
+            while not cancelled.is_set():
+                results = fetch_creator_videos(uploader_id, page, "pubdate", author, cookies)
+                if cancelled.is_set():
+                    return
+                ids = {track.bvid for track in results}
+                if results.has_more and not (ids - checked):
+                    break
+                checked.update(ids)
+                dated = [track for track in results if track.published_at is not None]
+                unread.update(track.bvid for track in dated if track.published_at > since)
+                if not results.has_more or any(track.published_at <= since for track in dated):
+                    report((uploader_id, since, len(unread)))
+                    break
+                page += 1
+                if cancelled.wait(0.5):
+                    return
+        except BilibiliError as exc:
+            if str(exc) in SEARCH_PAUSE_MESSAGES:
+                return
+        except HTTPError as exc:
+            if exc.code in (412, 429):
+                return
+        except OSError:
+            pass
+        if cancelled.wait(0.5):
+            return
+
+
 def search_creator_public_videos(uploader_id: int, author: str, page: int, *, keyword: str = "") -> SearchResults:
     keyword = keyword.strip()
     video_id = normalize_video_id(keyword)

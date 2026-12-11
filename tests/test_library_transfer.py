@@ -30,6 +30,19 @@ from echoplay.ui.window_frame import WindowsTextInputCursor
 
 
 class LibraryTransferTests(unittest.TestCase):
+    def test_transfer_keeps_custom_order_of_new_playlists_and_folders(self):
+        for favorites in (False, True):
+            first = self.store.create_playlist("先创建", favorites=favorites)
+            second = self.store.create_playlist("后创建", favorites=favorites)
+            self.assertTrue(self.store.reorder_playlists([second, first], favorites=favorites))
+            self.store.create_playlist("随后创建", favorites=favorites)
+            self.destination.create_playlist("本机已有", favorites=favorites)
+        export_library(self.store, self.path_to_archive)
+        restore_library(self.destination, self.path_to_archive)
+        for favorites in (False, True):
+            self.assertEqual([name for _, name in self.destination.list_playlists(favorites=favorites)],
+                             ["本机已有", "后创建", "先创建", "随后创建"])
+
     def setUp(self):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = LibraryStore(self.path / "source.sqlite3")
@@ -434,7 +447,7 @@ class TransferSettingsTests(unittest.TestCase):
             playlist.close()
 
     @unittest.skipUnless(os.name == "nt", "Windows native cursor messages")
-    def test_native_cursor_only_over_editable_text(self):
+    def test_native_cursor_restores_pointer_when_leaving_editable_text(self):
         dialog = PlaylistCreateDialog(self.window, {}, self.workers)
         self.addCleanup(dialog.close)
         dialog.show()
@@ -453,7 +466,31 @@ class TransferSettingsTests(unittest.TestCase):
             set_cursor.assert_called_once_with(native._ibeam)
 
             set_cursor.reset_mock()
+            cursor.pos.return_value = dialog.confirm.mapToGlobal(dialog.confirm.rect().center())
+            self.assertEqual(native.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(message)), (True, 1))
+            set_cursor.assert_called_once_with(native._pointer_cursors[Qt.CursorShape.ArrowCursor])
+
+            cursor.pos.return_value = surface.mapToGlobal(surface.rect().center())
+            native.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(message))
+            cursor.pos.return_value = dialog.destination.mapToGlobal(dialog.destination.rect().center())
+            set_cursor.reset_mock()
+            message.message = native._MOUSE_MOVE
+            self.assertEqual(native.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(message)), (False, 0))
+            set_cursor.assert_called_once_with(native._pointer_cursors[Qt.CursorShape.PointingHandCursor])
+
+            message.message = native._SET_CURSOR
+            cursor.pos.return_value = surface.mapToGlobal(surface.rect().center())
+            native.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(message))
+            message.message = native._LEFT_BUTTON_UP
+            cursor.pos.return_value = dialog.confirm.mapToGlobal(dialog.confirm.rect().center())
+            set_cursor.reset_mock()
+            self.assertEqual(native.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(message)), (False, 0))
+            set_cursor.assert_called_once_with(native._pointer_cursors[Qt.CursorShape.ArrowCursor])
+
+            set_cursor.reset_mock()
+            message.message = native._SET_CURSOR
             editor.setReadOnly(True)
+            cursor.pos.return_value = surface.mapToGlobal(surface.rect().center())
             self.assertEqual(native.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(message)), (False, 0))
             cursor.pos.return_value = dialog.confirm.mapToGlobal(dialog.confirm.rect().center())
             self.assertEqual(native.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(message)), (False, 0))

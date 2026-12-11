@@ -447,13 +447,22 @@ class ThemeMixin:
             QToolButton#volumeButton[pointerHover="true"] {{
                 background-color: {colors["hover"]};
             }}
-            QToolButton#playbackOrderButton, QToolButton#playbackQueueButton {{
+            QToolButton#playbackOrderButton, QToolButton#playbackSpeedButton, QToolButton#playbackQueueButton {{
                 background-color: transparent;
                 border: 1px solid transparent;
                 border-radius: 9px;
                 padding: 4px;
             }}
-            QToolButton#playbackOrderButton[pointerHover="true"], QToolButton#playbackQueueButton[pointerHover="true"] {{
+            QToolButton#playbackSpeedButton {{
+                color: {colors["muted"]};
+                font-size: 11px;
+                font-weight: 600;
+                padding: 0;
+            }}
+            QToolButton#playbackOrderButton[pointerHover="true"],
+            QToolButton#playbackSpeedButton[pointerHover="true"],
+            QToolButton#playbackSpeedButton[keyboardFocus="true"]:focus,
+            QToolButton#playbackQueueButton[pointerHover="true"] {{
                 background-color: {colors["hover"]};
             }}
             QToolButton#playbackOrderButton:checked {{
@@ -738,6 +747,10 @@ class ThemeMixin:
                 background-color: {colors["hover"]};
                 border-color: transparent;
             }}
+            QMenu#playbackRateMenu::indicator {{
+                image: none;
+                width: 0;
+            }}
             QMenu::separator {{
                 height: 1px;
                 background-color: {colors["border"]};
@@ -832,6 +845,7 @@ class ThemeMixin:
             QPushButton#playbackControlButton,
             QToolButton#volumeButton,
             QToolButton#playbackQueueButton,
+            QToolButton#playbackSpeedButton,
             QToolButton#playbackOrderButton {{
                 background-color: {colors["panel"]};
                 border: none;
@@ -856,6 +870,8 @@ class ThemeMixin:
             QToolButton#volumeButton[keyboardFocus="true"]:focus,
             QToolButton#playbackQueueButton[pointerHover="true"],
             QToolButton#playbackQueueButton[keyboardFocus="true"]:focus,
+            QToolButton#playbackSpeedButton[pointerHover="true"],
+            QToolButton#playbackSpeedButton[keyboardFocus="true"]:focus,
             QToolButton#playbackOrderButton[pointerHover="true"],
             QToolButton#playbackOrderButton[keyboardFocus="true"]:focus,
             QToolButton#playbackOrderButton:checked {{
@@ -1138,10 +1154,13 @@ class ThemeMixin:
         self._refresh_subscription_button()
         if self.page_stack.currentWidget() is self.subscriptions_tab:
             self._refresh_subscriptions()
+        else:
+            self._render_subscription_badges()
         self._refresh_track_control_icons()
         self._refresh_play_pause_icon()
         self._refresh_volume_icon()
         self._refresh_playback_order_icons()
+        self._refresh_playback_rate_selection()
         self._update_library_playing_indicator()
         self.results.viewport().update()
         self.history_results.viewport().update()

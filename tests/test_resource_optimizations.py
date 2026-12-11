@@ -159,6 +159,7 @@ class ResourceOptimizationTests(unittest.TestCase):
     def test_playback_order_survives_window_restart(self):
         settings = QSettings()
         previous = settings.value("playback/order")
+        previous_loop = settings.value("playback/loop_order")
         with tempfile.TemporaryDirectory() as directory, \
              patch("echoplay.ui.main_window.load_session", return_value={}), \
              patch.object(MainWindow, "_start_worker"):
@@ -166,7 +167,7 @@ class ResourceOptimizationTests(unittest.TestCase):
                 for mode in ("列表循环", "单曲循环", "随机播放"):
                     window = MainWindow(LibraryStore(Path(directory) / "library.db"))
                     try:
-                        window.playback_order_buttons[mode].click()
+                        window._set_playback_order(mode)
                         self.assertEqual(QSettings().value("playback/order"), mode)
                     finally:
                         window.close()
@@ -174,7 +175,11 @@ class ResourceOptimizationTests(unittest.TestCase):
                     try:
                         self.assertEqual(restored._selected_playback_order(), mode)
                         self.assertEqual(restored.playback_order, mode)
-                        self.assertTrue(restored.playback_order_buttons[mode].isChecked())
+                        self.assertEqual(restored.shuffle_button.isChecked(), mode == "随机播放")
+                        self.assertEqual(restored.repeat_button.isChecked(), mode != "随机播放")
+                        if mode == "随机播放":
+                            restored.shuffle_button.click()
+                            self.assertEqual(restored._selected_playback_order(), "单曲循环")
                     finally:
                         restored.close()
                 settings.setValue("playback/order", "invalid")
@@ -189,6 +194,10 @@ class ResourceOptimizationTests(unittest.TestCase):
                     settings.remove("playback/order")
                 else:
                     settings.setValue("playback/order", previous)
+                if previous_loop is None:
+                    settings.remove("playback/loop_order")
+                else:
+                    settings.setValue("playback/loop_order", previous_loop)
                 settings.sync()
 
     def test_count_matches_saved_playlist_after_removal(self):

@@ -72,6 +72,90 @@ class LibraryArtistTests(unittest.TestCase):
         rows = window.favorite_results if window.library_browse_modes.button(2).isChecked() else window.library_items
         return [rows.item(i).data(Qt.ItemDataRole.UserRole).title for i in range(rows.count())]
 
+    def test_sidebar_reordering_persists_independently_with_fixed_all_rows(self):
+        window = self.window
+        sidebar = window.library_playlist_list
+        self.store.create_playlist("第二个歌单")
+        self.store.create_playlist("第三个歌单")
+        first_folder = self.store.create_playlist("第一个收藏夹", favorites=True)
+        self.store.create_playlist("第二个收藏夹", favorites=True)
+        self.store.create_playlist("第三个收藏夹", favorites=True)
+        window._refresh_library_playlists()
+
+        def drag(source, target):
+            start = sidebar.visualItemRect(sidebar.item(source)).center()
+            end = sidebar.visualItemRect(sidebar.item(target)).center()
+            QTest.mousePress(sidebar.viewport(), Qt.MouseButton.LeftButton, pos=start)
+            QTest.mouseMove(sidebar.viewport(), end)
+            QTest.mouseRelease(sidebar.viewport(), Qt.MouseButton.LeftButton, pos=end)
+
+        for favorites, skin, pinned in ((False, "default", "全部歌曲"), (True, "excel", "全部收藏")):
+            with self.subTest(favorites=favorites):
+                window._set_skin(skin)
+                window.library_browse_modes.button(2 if favorites else 0).click()
+                self.app.processEvents()
+                self.assertEqual(sidebar.item(0).text(), pinned)
+                self.assertFalse(sidebar.item(0).flags() & Qt.ItemFlag.ItemIsDragEnabled)
+                self.assertTrue(sidebar.item(3).flags() & Qt.ItemFlag.ItemIsDragEnabled)
+                before = self.store.list_playlists(favorites=favorites)
+                drag(0, 3)
+                self.assertEqual(self.store.list_playlists(favorites=favorites), before)
+                drag(3, 0)
+                self.assertEqual(sidebar.currentItem().text(), before[-1][1])
+                self.assertEqual(sidebar.item(0).text(), pinned)
+                reopened = LibraryStore(self.store.path)
+                self.assertEqual(reopened.list_playlists(favorites=favorites), [before[-1], *before[:-1]])
+                if not favorites:
+                    self.assertEqual(reopened.list_playlists(favorites=True)[0][0], first_folder)
+
+        window.library_browse_modes.button(0).click()
+        self.assertEqual(sidebar.item(1).text(), "第三个歌单")
+        window.library_browse_modes.button(1).click()
+        self.assertFalse(sidebar.item(1).flags() & Qt.ItemFlag.ItemIsDragEnabled)
+
+    def test_dragged_collection_floats_within_the_sidebar_and_animates_the_gap(self):
+        window = self.window
+        sidebar = window.library_playlist_list
+        for favorites, skin in ((False, "default"), (True, "excel")):
+            with self.subTest(skin=skin):
+                for name in ("升序一", "升序二", "升序三"):
+                    self.store.create_playlist(name, favorites=favorites)
+                window._set_skin(skin)
+                window.library_browse_modes.button(2 if favorites else 0).click()
+                window._refresh_library_playlists()
+                self.app.processEvents()
+                original = self.store.list_playlists(favorites=favorites)
+                last_row = sidebar.count() - 1
+                last = sidebar.visualItemRect(sidebar.item(last_row))
+                viewport = sidebar.viewport()
+                area = sidebar._drag_area()
+                QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=last.center())
+                QTest.mouseMove(viewport, QPoint(last.center().x(), 1))
+                self.assertEqual(sidebar._floating_rect(area).top(), area.top())
+                self.assertEqual(sidebar._floating_rect(area).left(), last.left())
+                self.assertEqual(sidebar._drop_row, 1)
+                self.assertEqual(self.store.list_playlists(favorites=favorites), original)
+                sidebar._row_animation.setCurrentTime(sidebar._row_animation.duration() // 2)
+                animated_offset = sidebar._offset_for_row(1)
+                self.assertGreater(animated_offset, 0)
+                self.assertLess(animated_offset, last.height())
+                sidebar._row_animation.setCurrentTime(sidebar._row_animation.duration())
+                self.assertEqual(sidebar._offset_for_row(1), last.height())
+                QTest.mouseMove(viewport, QPoint(viewport.width() + 60, viewport.height() + 50))
+                self.assertEqual(sidebar._floating_rect(area).bottom(), area.bottom())
+                self.assertEqual(sidebar._floating_rect(area).left(), last.left())
+                QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=QPoint(last.center().x(), 1))
+                self.assertEqual(self.store.list_playlists(favorites=favorites), [original[-1], *original[:-1]])
+                self.assertIsNone(sidebar._drop_row)
+
+                first = sidebar.visualItemRect(sidebar.item(1))
+                QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=first.center())
+                QTest.mouseMove(viewport, last.bottomLeft() + QPoint(6, 0))
+                sidebar._row_animation.setCurrentTime(sidebar._row_animation.duration() // 2)
+                self.assertLess(sidebar._offset_for_row(2), 0)
+                QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=last.bottomLeft() + QPoint(6, 0))
+                self.assertEqual(self.store.list_playlists(favorites=favorites), original)
+
     def test_switch_uses_the_playlist_sidebar_and_sorts_artists_and_their_tracks(self):
         window = self.window
         sidebar = window.library_playlist_list

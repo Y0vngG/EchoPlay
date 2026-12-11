@@ -12,7 +12,11 @@ from echoplay.ui.widgets import text_input_surface
 
 
 class WindowsTextInputCursor(QAbstractNativeEventFilter):
-    """Answer the native cursor request when it hits an editable text surface."""
+    """Set the native text cursor and release it when the pointer leaves the editor."""
+
+    _SET_CURSOR = 0x0020
+    _MOUSE_MOVE = 0x0200
+    _LEFT_BUTTON_UP = 0x0202
 
     def __init__(self):
         super().__init__()
@@ -21,6 +25,14 @@ class WindowsTextInputCursor(QAbstractNativeEventFilter):
         load_cursor.argtypes = (wintypes.HINSTANCE, ctypes.c_void_p)
         load_cursor.restype = wintypes.HANDLE
         self._ibeam = load_cursor(None, 32513)  # IDC_IBEAM
+        self._pointer_cursors = {
+            Qt.CursorShape.ArrowCursor: load_cursor(None, 32512),
+            Qt.CursorShape.PointingHandCursor: load_cursor(None, 32649),
+            Qt.CursorShape.SizeHorCursor: load_cursor(None, 32644),
+            Qt.CursorShape.SizeVerCursor: load_cursor(None, 32645),
+            Qt.CursorShape.IBeamCursor: self._ibeam,
+        }
+        self._text_cursor_active = False
         self._set_cursor = user32.SetCursor
         self._set_cursor.argtypes = (wintypes.HANDLE,)
         self._set_cursor.restype = wintypes.HANDLE
@@ -29,19 +41,35 @@ class WindowsTextInputCursor(QAbstractNativeEventFilter):
         if event_type != b"windows_generic_MSG":
             return False, 0
         message = wintypes.MSG.from_address(int(address))
-        if message.message != 0x0020 or message.lParam & 0xffff != 1:  # WM_SETCURSOR, HTCLIENT
+        set_cursor_request = message.message == self._SET_CURSOR
+        if set_cursor_request:
+            if message.lParam & 0xffff != 1:  # HTCLIENT
+                return False, 0
+        elif not self._text_cursor_active or message.message not in (self._MOUSE_MOVE, self._LEFT_BUTTON_UP):
             return False, 0
         if not self._ibeam or QGuiApplication.overrideCursor() is not None:
             return False, 0
 
         window = QWidget.find(int(message.hWnd or 0))
-        if window is not None:
-            pos = window.mapFromGlobal(QCursor.pos())
-            if window.rect().contains(pos):
-                widget = window.childAt(pos) or window
-                editor, surface = text_input_surface(widget)
-                if editor is not None and widget is surface and editor.isEnabled() and not editor.isReadOnly():
-                    self._set_cursor(self._ibeam)
+        if window is None:
+            return False, 0
+        pos = window.mapFromGlobal(QCursor.pos())
+        if not window.rect().contains(pos):
+            return False, 0
+        widget = window.childAt(pos) or window
+        editor, surface = text_input_surface(widget)
+        if editor is not None and widget is surface and editor.isEnabled() and not editor.isReadOnly():
+            if set_cursor_request:
+                self._set_cursor(self._ibeam)
+                self._text_cursor_active = True
+                return True, 1
+        elif self._text_cursor_active:
+            self._text_cursor_active = False
+            shape = Qt.CursorShape.ArrowCursor if editor is not None and widget is surface else widget.cursor().shape()
+            cursor = self._pointer_cursors.get(shape)
+            if cursor:
+                self._set_cursor(cursor)
+                if set_cursor_request:
                     return True, 1
         return False, 0
 

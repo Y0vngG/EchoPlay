@@ -5,7 +5,8 @@ from enum import Enum, IntEnum
 from html import escape
 from math import ceil
 from pathlib import Path
-from time import monotonic
+from threading import Event
+from time import monotonic, time
 import logging
 from random import shuffle
 import re
@@ -64,7 +65,6 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpacerItem,
     QStackedWidget,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -81,6 +81,7 @@ from echoplay.services.bilibili import (
     SEARCH_PAGE_URL,
     SEARCH_PAUSE_MESSAGES,
     BilibiliError,
+    check_creator_updates,
     fetch_account_avatar,
     fetch_account_profile,
     fetch_cover,
@@ -119,6 +120,7 @@ from echoplay.ui.theme import ThemeMixin
 from echoplay.ui.widgets import (
     ExcelCellPanel,
     ExcelDetailListWidget,
+    LibraryCollectionList,
     ExcelPlaybackCell,
     PlaybackStatusLabel,
     OutlinedPushButton,
@@ -132,8 +134,8 @@ from echoplay.ui.widgets import (
     ExcelSheetRowHeader,
     ExcelSidebar,
     ExcelRibbonImage,
-    SmoothScrollListWidget,
     SubscriptionListWidget,
+    SubscriptionUpdateBadge,
     SmoothScrollArea,
     SettingsDetailLabel,
     MarqueeLabel,
@@ -157,10 +159,13 @@ if TYPE_CHECKING:
 
 _BVID_PATTERN = re.compile(r"BV[0-9A-Za-z]{10}")
 _PLAYBACK_INFO_MIN_WIDTH = 112
+_LOOP_ICONS = {"列表循环": "repeat_all", "单曲循环": "repeat_one"}
+_PLAYBACK_RATES = (2.5, 2.0, 1.75, 1.5, 1.25, 1.0)
 _LIBRARY_COVER_RETRY_SECONDS = 15
 _BILIBILI_TIMEZONE = timezone(timedelta(hours=8))
 _CREATOR_RETRY_MS = 800
 _CREATOR_RESTRICTION_RETRY_MS = 1000
+_SUBSCRIPTION_CHECK_INTERVAL_MS = 5 * 60 * 1000
 
 
 class _PlaybackStatus(Enum):
@@ -193,6 +198,7 @@ class _FavoritesScope:
 
 
 class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
+    _subscription_update_found = Signal(object)
     _audio_stream_ready = Signal(object, object)
     _audio_stream_failed = Signal(str, str)
     _audio_device_ready = Signal(object, object, object)
@@ -279,6 +285,13 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._pending_subscription_profiles: set[int] = set()
         self._pending_subscription_avatars: set[str] = set()
         self._subscription_avatars: OrderedDict[str, QPixmap] = OrderedDict()
+        self._subscription_counts = self.store.subscription_update_counts()
+        self._subscription_check_cancelled: Event | None = None
+        self._subscription_check_timer = QTimer(self)
+        self._subscription_check_timer.setSingleShot(True)
+        self._subscription_check_timer.timeout.connect(self._check_subscription_updates)
+        self._subscription_update_found.connect(self._subscription_update_count_loaded, Qt.ConnectionType.QueuedConnection)
+        self._creator_opened_at = 0
         self._creator_source: Track | None = None
         self._creator_keyword = ""
         self._creator_page = 1
@@ -623,6 +636,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.navigation_group = QButtonGroup(self)
         self.search_nav_button = QPushButton("发现")
         self.subscriptions_nav_button = QPushButton("订阅")
+        self.subscriptions_nav_badge = SubscriptionUpdateBadge(self.subscriptions_nav_button)
+        badge_layout = QHBoxLayout(self.subscriptions_nav_button)
+        badge_layout.setContentsMargins(0, 0, 10, 0)
+        badge_layout.addStretch()
+        badge_layout.addWidget(self.subscriptions_nav_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         self.library_nav_button = QPushButton("曲库", sidebar)
         self.library_nav_button.hide()
         self.settings_nav_button = QPushButton("设置")
@@ -663,6 +681,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         elif page is self.subscriptions_tab:
             self.page_stack.setCurrentWidget(page)
             self._refresh_subscriptions()
+            self._schedule_subscription_check()
         elif page is self.library_tab:
             self._open_library_view()
         else:
@@ -810,45 +829,72 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         colors = self._theme_colors()
         muted = QColor(colors["muted"])
         accent = QColor(colors["accent"])
-        for mode, icon_name in self.playback_order_options:
-            button = self.playback_order_buttons[mode]
-            button.setIcon(
-                _make_control_icon(
-                    icon_name,
-                    accent if mode == self.playback_order else muted,
-                )
-            )
-            button.setChecked(mode == self.playback_order)
+        shuffling = self.playback_order == "随机播放"
+        self.repeat_button.setIcon(_make_control_icon(_LOOP_ICONS[self.loop_order], muted if shuffling else accent))
+        self.repeat_button.setChecked(not shuffling)
+        self.repeat_button.setAccessibleName(self.loop_order)
+        self.repeat_button.setToolTip(f"{self.loop_order} · 点击切换循环模式")
+        self.shuffle_button.setIcon(_make_control_icon("shuffle", accent if shuffling else muted))
+        self.shuffle_button.setChecked(shuffling)
         self.playback_queue_button.setIcon(_make_control_icon("playback_queue", muted))
 
-    def _set_playback_order_by_id(self, order_id: int):
-        if not 0 <= order_id < len(self.playback_order_options):
-            raise ValueError(f"Unknown playback order id: {order_id}")
-        self._set_playback_order(self.playback_order_options[order_id][0])
+    def _toggle_loop_order(self):
+        if self.playback_order == "随机播放":
+            self._set_playback_order(self.loop_order)
+        else:
+            self._set_playback_order("单曲循环" if self.loop_order == "列表循环" else "列表循环")
+
+    def _toggle_shuffle(self):
+        self._set_playback_order(self.loop_order if self.playback_order == "随机播放" else "随机播放")
 
     def _set_playback_order(self, mode: str):
-        if mode not in self.playback_order_buttons:
+        if mode not in _LOOP_ICONS and mode != "随机播放":
             raise ValueError(f"Unknown playback order: {mode}")
         if mode != self.playback_order:
             self._playback_queue_tail = None
             self._shuffle_remaining.clear()
             self._shuffle_playlist_ids.clear()
         self.playback_order = mode
+        if mode in _LOOP_ICONS:
+            self.loop_order = mode
+            self.settings.setValue("playback/loop_order", mode)
         self._refresh_playback_order_icons()
         self._refresh_playback_queue_popup()
         self.settings.setValue("playback/order", mode)
         self.settings.sync()
 
     def _selected_playback_order(self) -> str:
-        order_id = self.playback_order_group.checkedId()
-        if order_id < 0:
-            return "列表循环"
-        return self.playback_order_options[order_id][0]
+        return self.playback_order
 
     def _effective_playback_order(self) -> str:
         if self._playback_result_tracks is not None and len(self._playback_result_tracks) == 1:
             return "单曲循环"
         return self._selected_playback_order()
+
+    def _show_playback_rate_menu(self):
+        button = self.playback_speed_button
+        menu = self.playback_rate_menu
+        menu.ensurePolished()
+        size = menu.sizeHint()
+        menu.popup(button.mapToGlobal(QPoint(button.width() - size.width(), -size.height())))
+
+    def _set_playback_rate(self, rate: float):
+        self.playback_rate = rate
+        self.media_player.setPlaybackRate(rate)
+        label = f"{rate:g}×"
+        self.playback_speed_button.setText(label)
+        self.playback_speed_button.setToolTip(f"播放倍速 {label}")
+        self.playback_speed_button.setAccessibleName(self.playback_speed_button.toolTip())
+        self._refresh_playback_rate_selection()
+        self.settings.setValue("playback/rate", rate)
+        self.settings.sync()
+
+    def _refresh_playback_rate_selection(self):
+        check = _make_control_icon("check", QColor(self._theme_colors()["accent"]))
+        for rate, action in self.playback_rate_actions.items():
+            selected = rate == self.playback_rate
+            action.setChecked(selected)
+            action.setIcon(check if selected else QIcon())
 
     def toggle_mute(self):
         if self.volume_slider.value() > 0:
@@ -1216,6 +1262,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
     def _refresh_subscriptions(self):
         creators = self.store.list_creator_subscriptions()
+        self._subscription_counts = self.store.subscription_update_counts()
         self._subscription_rows.clear()
         self.subscription_list.clear()
         for creator in creators:
@@ -1228,6 +1275,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                     and (creator.followers is None or not creator.avatar_url)):
                 self._load_subscription_profile(creator.uploader_id)
         self.subscriptions_empty.setVisible(not creators)
+        self._render_subscription_badges()
 
     def _render_subscription(self, item, creator: CreatorSubscription):
         item.setData(Qt.ItemDataRole.UserRole, creator)
@@ -1252,13 +1300,14 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             labels.addWidget(name)
             labels.addWidget(followers)
             layout.addLayout(labels, 1)
+            layout.addWidget(SubscriptionUpdateBadge(row), 0, Qt.AlignmentFlag.AlignVCenter)
             self.subscription_list.setItemWidget(item, row)
         avatar = row.findChild(QLabel, "subscriptionAvatar")
         name = row.findChild(QLabel, "subscriptionName")
         followers = row.findChild(QLabel, "mutedText")
         name.setText(creator.name)
         followers.setText(f"{creator.followers:,} 粉丝" if creator.followers is not None else "粉丝数暂不可用")
-        item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{creator.name}，{followers.text()}")
+        self._render_subscription_row_badge(item)
         pixmap = self._subscription_avatars.get(creator.avatar_url)
         if pixmap is None:
             avatar.setText(creator.name[:1] or "UP")
@@ -1267,6 +1316,50 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         else:
             self._subscription_avatars.move_to_end(creator.avatar_url)
             avatar.setPixmap(pixmap)
+
+    def _render_subscription_row_badge(self, item):
+        creator = item.data(Qt.ItemDataRole.UserRole)
+        row = self.subscription_list.itemWidget(item)
+        badge = row.findChild(SubscriptionUpdateBadge)
+        count = self._subscription_counts.get(creator.uploader_id, 0)
+        badge.set_count(count, self.theme == "dark")
+        followers = row.findChild(QLabel, "mutedText").text()
+        updates = f"，{count} 个新视频" if count else ""
+        item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{creator.name}，{followers}{updates}")
+
+    def _render_subscription_badges(self):
+        total = sum(self._subscription_counts.values())
+        self.subscriptions_nav_badge.set_count(total, self.theme == "dark")
+        self.subscriptions_nav_button.setAccessibleName(f"订阅，{total} 个新视频" if total else "订阅")
+        for item in self._subscription_rows.values():
+            self._render_subscription_row_badge(item)
+
+    def _schedule_subscription_check(self):
+        if not self._subscription_check_timer.isActive():
+            self._subscription_check_timer.start(750)
+
+    def _check_subscription_updates(self):
+        targets = self.store.subscription_update_targets()
+        if not targets:
+            return
+        self._subscription_check_timer.start(_SUBSCRIPTION_CHECK_INTERVAL_MS)
+        if not self.isVisible() or self.isMinimized() or self._subscription_check_cancelled is not None:
+            return
+        cancelled = Event()
+        self._subscription_check_cancelled = cancelled
+        worker = Worker(check_creator_updates, targets, dict(self.bilibili_cookies), cancelled,
+                        self._subscription_update_found.emit)
+        worker.signals.finished.connect(self._subscription_check_finished, Qt.ConnectionType.QueuedConnection)
+        self._start_worker(worker)
+
+    def _subscription_check_finished(self, _worker):
+        self._subscription_check_cancelled = None
+
+    def _subscription_update_count_loaded(self, update):
+        cancelled = self._subscription_check_cancelled
+        if cancelled is not None and not cancelled.is_set() and self.store.set_subscription_update_count(*update):
+            self._subscription_counts = self.store.subscription_update_counts()
+            self._render_subscription_badges()
 
     def _load_subscription_profile(self, uploader_id: int):
         if uploader_id in self._pending_subscription_profiles:
@@ -1521,7 +1614,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.add_playlist_button.clicked.connect(self._create_library_playlist)
         self.add_playlist_button.setFixedHeight(32)
         self.add_playlist_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.library_playlist_list = SmoothScrollListWidget()
+        self.library_playlist_list = LibraryCollectionList()
         self.library_playlist_list.setObjectName("libraryPlaylistList")
         self.library_playlist_list.setMouseTracking(True)
         self.library_sidebar_viewport = self.library_playlist_list.viewport()
@@ -1538,6 +1631,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.library_playlist_list.itemSelectionChanged.connect(
             self._on_library_playlist_selected
         )
+        self.library_playlist_list.model().rowsMoved.connect(self._save_library_sidebar_order)
         self.library_playlist_list.itemClicked.connect(self._open_library_view)
         self.library_playlist_list.itemActivated.connect(self._open_library_view)
         self.library_playlist_list.customContextMenuRequested.connect(
@@ -1685,6 +1779,10 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         for key, name in entries:
             item = QListWidgetItem(name)
             item.setData(Qt.ItemDataRole.UserRole, key)
+            flags = item.flags() & ~Qt.ItemFlag.ItemIsDropEnabled
+            if self.library_by_artist or key is None:
+                flags &= ~Qt.ItemFlag.ItemIsDragEnabled
+            item.setFlags(flags)
             sidebar.addItem(item)
             if key == selected:
                 selected_item = item
@@ -1704,6 +1802,19 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             entries = [(None, "全部歌曲"), *self.store.list_playlists()]
             selected = self.selected_library_playlist_id
         self._set_library_collection_id(self._populate_library_sidebar(entries, selected))
+
+    def _save_library_sidebar_order(self):
+        if self.library_by_artist:
+            return
+        sidebar = self.library_playlist_list
+        ids = [sidebar.item(row).data(Qt.ItemDataRole.UserRole) for row in range(sidebar.count())]
+        try:
+            if ids and ids[0] is None and self.store.reorder_playlists(ids[1:], favorites=self._viewing_favorites):
+                return
+        except sqlite3.Error:
+            logging.getLogger("echoplay.library").exception("Could not save the collection order")
+        self._notify_library_change("未能保存排序，请重试。")
+        QTimer.singleShot(0, self, self._refresh_library_playlists)
 
     def _refresh_library_artists(self):
         entries = [(artist, artist or "未知歌手") for artist in self.store.list_artists()]
@@ -2011,27 +2122,31 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.volume_slider.valueChanged.connect(self.set_volume)
         self.set_volume(self.volume_slider.value())
         self.playback_order = "列表循环"
-        self.playback_order_options = (
-            ("列表循环", "repeat_all"),
-            ("单曲循环", "repeat_one"),
-            ("随机播放", "shuffle"),
-        )
-        self.playback_order_buttons: dict[str, QToolButton] = {}
-        self.playback_order_group = QButtonGroup(self)
-        self.playback_order_group.setExclusive(True)
-        for order_id, (mode, _) in enumerate(self.playback_order_options):
-            button = OutlinedToolButton()
+        saved_loop = self.settings.value("playback/loop_order", "列表循环", type=str)
+        self.loop_order = saved_loop if saved_loop in _LOOP_ICONS else "列表循环"
+        self.repeat_button = OutlinedToolButton()
+        self.shuffle_button = OutlinedToolButton()
+        for button in (self.repeat_button, self.shuffle_button):
             button.setObjectName("playbackOrderButton")
             button.setCheckable(True)
-            button.setIconSize(QSize(22, 22))
-            button.setFixedSize(32, 32)
-            button.setToolTip(mode)
-            button.setAccessibleName(mode)
-            self.playback_order_group.addButton(button, order_id)
-            self.playback_order_buttons[mode] = button
-        self.playback_order_group.idClicked.connect(
-            self._set_playback_order_by_id
-        )
+        self.repeat_button.clicked.connect(self._toggle_loop_order)
+        self.shuffle_button.clicked.connect(self._toggle_shuffle)
+        self.shuffle_button.setToolTip("随机播放")
+        self.shuffle_button.setAccessibleName("随机播放")
+        self.playback_speed_button = OutlinedToolButton()
+        self.playback_speed_button.setObjectName("playbackSpeedButton")
+        self.playback_speed_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.playback_speed_button.clicked.connect(self._show_playback_rate_menu)
+        self.playback_rate_menu = QMenu(self.playback_speed_button)
+        self.playback_rate_menu.setObjectName("playbackRateMenu")
+        self.playback_rate_actions = {}
+        for rate in _PLAYBACK_RATES:
+            action = self.playback_rate_menu.addAction(f"{rate:g}×")
+            action.setCheckable(True)
+            action.triggered.connect(lambda _checked=False, speed=rate: self._set_playback_rate(speed))
+            self.playback_rate_actions[rate] = action
+        saved_rate = self.settings.value("playback/rate", 1.0, type=float)
+        self._set_playback_rate(saved_rate if saved_rate in _PLAYBACK_RATES else 1.0)
         self.playback_queue_button = OutlinedToolButton()
         self.playback_queue_button.setObjectName("playbackQueueButton")
         self.playback_queue_button.setIconSize(QSize(22, 22))
@@ -2042,7 +2157,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.playback_queue_popup.tracks.itemDoubleClicked.connect(self._play_queued_track)
         saved_order = self.settings.value("playback/order", "列表循环", type=str)
         self._set_playback_order(
-            saved_order if saved_order in self.playback_order_buttons else "列表循环"
+            saved_order if saved_order in _LOOP_ICONS or saved_order == "随机播放" else "列表循环"
         )
         self.playback_cover = QLabel("♪")
         self._playback_cover_key = None
@@ -2090,7 +2205,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
     def _set_playback_layout(self, excel):
         for button in (self.previous_button, self.next_button, self.play_pause_button,
-                       self.volume_button, *self.playback_order_buttons.values(),
+                       self.volume_button, self.repeat_button, self.shuffle_button, self.playback_speed_button,
                        self.playback_queue_button):
             if excel:
                 button.setMinimumSize(0, 0)
@@ -2116,7 +2231,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 (self.previous_button, 0), (self.play_pause_button, 0), (self.next_button, 0),
                 (self.elapsed_label, 0), (self.progress_slider, 2), (self.duration_label, 0),
                 (self.volume_button, 0), (self.volume_slider, 0),
-                *((button, 0) for button in self.playback_order_buttons.values()),
+                (self.repeat_button, 0), (self.shuffle_button, 0), (self.playback_speed_button, 0),
                 (self.playback_queue_button, 0),
             ):
                 self.playback_row.addWidget(widget, stretch)
@@ -2124,16 +2239,15 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._reserve_playback_status_space()
 
     def _place_excel_playback_controls(self):
-        repeat_all, repeat_one, shuffle_button = self.playback_order_buttons.values()
         transport = (
             (self.previous_button, 0, 1),
             (self.play_pause_button, 1, 1),
             (self.next_button, 2, 1),
             (self.volume_button, 3, 1),
             (self.volume_slider, 4, 2),
-            (repeat_all, 6, 1),
-            (repeat_one, 7, 1),
-            (shuffle_button, 8, 1),
+            (self.repeat_button, 6, 1),
+            (self.shuffle_button, 7, 1),
+            (self.playback_speed_button, 8, 1),
             (self.playback_queue_button, 9, 3),
         )
         cells = {widget: (1, column, 1, span) for widget, column, span in transport}
@@ -2410,6 +2524,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             previous_player.setAudioOutput(None)
             self.media_player = preloaded_player
             self.media_player.setAudioOutput(self.audio_output)
+            self.media_player.setPlaybackRate(self.playback_rate)
             self._connect_playback_signals(self.media_player, True)
             previous_player.deleteLater()
             buffer.preloaded_player = None
@@ -3306,6 +3421,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.search_generation += 1
         self._creator_generation += 1
         self._creator_retry_timer.stop()
+        self._subscription_check_timer.stop()
+        if self._subscription_check_cancelled is not None:
+            self._subscription_check_cancelled.set()
         self._taskbar_icon_refresh_timer.stop()
         self._cache_monitor.stop()
         self._library_filter_timer.stop()
@@ -4204,6 +4322,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if self.page_stack.currentWidget() is self.creator_tab and self._creator_id == creator.uploader_id:
             return
         self._creator_id = creator.uploader_id
+        self._creator_opened_at = int(time())
         self._creator_avatar_url = creator.avatar_url
         self._creator_followers_count = creator.followers
         self._creator_source = source
@@ -4283,6 +4402,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self.creator_subscribe_button.setChecked(checked)
             self._refresh_subscription_button()
         self._refresh_subscriptions()
+        if checked:
+            self._schedule_subscription_check()
         return True
 
     def _current_creator_subscription(self) -> CreatorSubscription:
@@ -4383,6 +4504,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _creator_videos_loaded(self, generation, page, results):
         if generation != self._creator_generation:
             return
+        if (page == 1 and not self._creator_keyword and (results or not self._creator_public)
+                and self.page_stack.currentWidget() is self.creator_tab
+                and self.store.mark_subscription_updates_seen(self._creator_id, self._creator_opened_at)):
+            self._subscription_counts = self.store.subscription_update_counts()
+            self._render_subscription_badges()
         added = {}
         for track in results:
             if track.bvid not in self._creator_seen:
@@ -5194,6 +5320,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 timer.start()
             if hasattr(self, "excel_grid_timer"):
                 self._queue_excel_grid_sync()
+            if self.isVisible() and not self.isMinimized() and hasattr(self, "_subscription_check_timer"):
+                self._schedule_subscription_check()
         if event.type() == QEvent.Type.WindowStateChange:
             title_bar = getattr(self, "window_title_bar", None)
             if title_bar is not None:

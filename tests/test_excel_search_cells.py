@@ -371,14 +371,16 @@ class ExcelSearchCellTests(unittest.TestCase):
 
                     transport = window.excel_transport
                     for button in (window.previous_button, window.play_pause_button, window.next_button,
-                                   window.volume_button, *window.playback_order_buttons.values(),
+                                   window.volume_button, window.repeat_button, window.shuffle_button,
+                                   window.playback_speed_button,
                                    window.playback_queue_button):
                         self.assertEqual(button.geometry(),
                                          transport.cell_rect(*transport._cells[button]).adjusted(0, 0, -1, -1))
-                    button = window.playback_order_buttons["单曲循环"]
-                    window.playback_order_buttons["列表循环"].click()
+                    button = window.repeat_button
+                    window._set_playback_order("列表循环")
                     QTest.mouseClick(button, Qt.MouseButton.LeftButton, pos=QPoint(2, 2))
                     self.assertTrue(button.isChecked())
+                    self.assertEqual(window._selected_playback_order(), "单曲循环")
                 window._set_skin("default")
                 self.assertFalse(window.excel_control_borders.isVisible())
                 self.assertEqual(window.play_pause_button.size(), QSize(42, 42))
