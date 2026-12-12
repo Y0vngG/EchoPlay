@@ -171,6 +171,29 @@ class LibraryStore:
                 payload TEXT NOT NULL,
                 PRIMARY KEY (bvid, page_number, is_standalone)
             )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS discovery_plays (
+                id INTEGER PRIMARY KEY,
+                all_songs INTEGER UNIQUE,
+                playlist_id INTEGER UNIQUE REFERENCES playlists(id) ON DELETE CASCADE,
+                bvid TEXT, page_number INTEGER, is_standalone INTEGER,
+                UNIQUE (bvid, page_number, is_standalone),
+                FOREIGN KEY (bvid, page_number, is_standalone)
+                    REFERENCES favorites(bvid, page_number, is_standalone) ON DELETE CASCADE
+            )""")
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recent_playlists'").fetchone():
+                connection.execute("""INSERT OR IGNORE INTO discovery_plays (playlist_id)
+                                      SELECT playlist_id FROM recent_playlists ORDER BY id""")
+                connection.execute("DROP TABLE recent_playlists")
+            connection.execute("""CREATE TABLE IF NOT EXISTS favorite_progress (
+                bvid TEXT NOT NULL,
+                page_number INTEGER NOT NULL,
+                is_standalone INTEGER NOT NULL,
+                last_page INTEGER NOT NULL,
+                position_ms INTEGER NOT NULL,
+                PRIMARY KEY (bvid, page_number, is_standalone),
+                FOREIGN KEY (bvid, page_number, is_standalone)
+                    REFERENCES favorites(bvid, page_number, is_standalone) ON DELETE CASCADE
+            )""")
             connection.execute("""CREATE TABLE IF NOT EXISTS favorite_folder_tracks (
                 folder_id INTEGER NOT NULL REFERENCES favorite_folders(id) ON DELETE CASCADE,
                 bvid TEXT NOT NULL,
@@ -278,6 +301,57 @@ class LibraryStore:
         with self._connect() as connection:
             return [row[0] for row in connection.execute(
                 "SELECT keyword FROM search_history ORDER BY id DESC LIMIT ?", (SEARCH_HISTORY_LIMIT,))]
+
+    def record_playlist_playback(self, playlist_id: int | None, track: Track) -> None:
+        with self._connect() as connection:
+            if playlist_id is None:
+                connection.execute("INSERT OR REPLACE INTO discovery_plays (all_songs) VALUES (1)")
+                return
+            connection.execute(
+                """INSERT OR REPLACE INTO discovery_plays (playlist_id)
+                   SELECT playlist_id FROM playlist_tracks
+                   WHERE playlist_id = ? AND bvid = ? AND page_number = ? AND is_standalone = ?""",
+                (playlist_id, *track.playlist_id),
+            )
+
+    def record_favorite_playback(self, favorite: Track) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT OR REPLACE INTO discovery_plays (bvid, page_number, is_standalone)
+                   SELECT bvid, page_number, is_standalone FROM favorites
+                   WHERE bvid = ? AND page_number = ? AND is_standalone = ?""",
+                favorite.playlist_id,
+            )
+
+    def discovery_recommendations(self):
+        # A shared sequence orders successful plays even within the same second.
+        with self._connect() as connection:
+            total, last_all = connection.execute(
+                "SELECT count(*), (SELECT id FROM discovery_plays WHERE all_songs = 1) FROM library"
+            ).fetchone()
+            playlists = connection.execute(
+                """SELECT r.id, p.id, p.name, (SELECT count(*) FROM playlist_tracks WHERE playlist_id = p.id)
+                   FROM discovery_plays r JOIN playlists p ON p.id = r.playlist_id
+                   WHERE EXISTS (SELECT 1 FROM playlist_tracks WHERE playlist_id = p.id)
+                   ORDER BY r.id DESC LIMIT 3"""
+            ).fetchall()
+            favorites = connection.execute(
+                """SELECT r.id, f.payload FROM discovery_plays r JOIN favorites f
+                   USING (bvid, page_number, is_standalone)
+                   ORDER BY r.id DESC LIMIT 3"""
+            ).fetchall()
+            if len(favorites) < 3:
+                favorites.extend(connection.execute(
+                    """SELECT NULL, f.payload FROM favorites f LEFT JOIN discovery_plays r
+                       USING (bvid, page_number, is_standalone)
+                       WHERE r.id IS NULL ORDER BY f.rowid DESC LIMIT ?""", (3 - len(favorites),)
+                ))
+        entries = [(last_all or 0, None, "全部歌曲", total), *playlists]
+        for sequence, payload in favorites:
+            track = Track(**json.loads(payload))
+            entries.append((sequence or 0, track, track.title, None))
+        entries.sort(key=lambda entry: entry[0], reverse=True)
+        return [(target, title, count) for _, target, title, count in entries]
 
     def record_playback(self, track: Track) -> None:
         with self._connect() as connection:
@@ -677,6 +751,33 @@ class LibraryStore:
                 ((folder_id, *track.playlist_id) for track in tracks),
             )
         return cursor.rowcount
+
+    def favorite_progress(self, favorite: Track) -> tuple[int, int] | None:
+        with self._connect() as connection:
+            return connection.execute(
+                """SELECT last_page, position_ms FROM favorite_progress
+                   WHERE bvid = ? AND page_number = ? AND is_standalone = ?""",
+                favorite.playlist_id,
+            ).fetchone()
+
+    def save_favorite_progress(self, favorite: Track, page: int, position_ms: int) -> None:
+        with self._connect() as connection:
+            if not position_ms and page == favorite.page_number:
+                connection.execute(
+                    """DELETE FROM favorite_progress
+                       WHERE bvid = ? AND page_number = ? AND is_standalone = ?""",
+                    favorite.playlist_id,
+                )
+                return
+            # Playback may outlive the favorite. Never recreate a removed entry.
+            connection.execute(
+                """INSERT INTO favorite_progress
+                   SELECT bvid, page_number, is_standalone, ?, ? FROM favorites
+                   WHERE bvid = ? AND page_number = ? AND is_standalone = ?
+                   ON CONFLICT DO UPDATE SET last_page = excluded.last_page,
+                                             position_ms = excluded.position_ms""",
+                (page, position_ms, *favorite.playlist_id),
+            )
 
     def get_favorite(self, track: Track) -> Track | None:
         with self._connect() as connection:

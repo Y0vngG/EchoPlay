@@ -251,7 +251,13 @@ def _make_control_icon(name: str, color: QColor) -> QIcon:
     # The playlist action uses the same text inset as the list rows.
     pixmap = QPixmap(28 if name == "playlist_add" else 24, 24)
     pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
+    with QPainter(pixmap) as painter:
+        _draw_control_icon(painter, name, color)
+    return QIcon(pixmap)
+
+
+def _draw_control_icon(painter: QPainter, name: str, color: QColor):
+    """Draw in logical 24-unit coordinates at the target device's resolution."""
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(
         QPen(
@@ -462,7 +468,6 @@ def _make_control_icon(name: str, color: QColor) -> QIcon:
                 "volume_high": 3,
             }.get(name)
             if wave_count is None:
-                painter.end()
                 raise ValueError(f"Unknown control icon: {name}")
             center_x, center_y = 12, 12
             for radius in (4, 7, 10)[:wave_count]:
@@ -475,11 +480,7 @@ def _make_control_icon(name: str, color: QColor) -> QIcon:
                     120 * 16,
                 )
     else:
-        painter.end()
         raise ValueError(f"Unknown control icon: {name}")
-
-    painter.end()
-    return QIcon(pixmap)
 
 
 def _make_skin_preview_icon() -> QIcon:

@@ -90,6 +90,12 @@ class ExcelSearchCellTests(unittest.TestCase):
                             background = pixel(point)
                             playing_marker = pixel(marker)
                             self.assertEqual(playing_marker.name(), window._theme_colors()["accent"])
+                            if skin == "excel":
+                                image = viewport.grab().toImage()
+                                scale = image.devicePixelRatio()
+                                for y in range(playing.top() + 2, playing.bottom() - 2):
+                                    for x in range(playing.left() + 5, playing.left() + 9):
+                                        self.assertEqual(image.pixelColor(round(x * scale), round(y * scale)), background)
                             QTest.mouseMove(viewport, point)
                             QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=point)
                             self.settle()

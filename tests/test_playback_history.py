@@ -1,5 +1,6 @@
 import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from contextlib import closing
 from pathlib import Path
 from dataclasses import replace
 import tempfile
@@ -15,6 +16,43 @@ from echoplay.ui.main_window import MainWindow
 
 
 class PlaybackHistoryTests(unittest.TestCase):
+    def test_history_playing_marker_matches_video_and_part(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            store = LibraryStore(Path(directory) / "library.db")
+            settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+            first = Track("BVbook", "Book", "Reader", "36:23", "", "", page_count=3)
+            third = replace(first, page_number=3)
+            cases = ((third, [3]), (first, [1]), (replace(first, page_number=2), []),
+                     (replace(first, bvid="BVother"), []))
+            store.record_playback(first)
+            store.record_playback(third)
+            with (
+                patch("echoplay.ui.main_window.QSettings", return_value=settings),
+                patch("echoplay.ui.main_window.load_session", return_value={}),
+                patch.object(MainWindow, "_start_worker"),
+                closing(MainWindow(store)) as window,
+                patch.object(window.media_player, "playbackState", return_value=QMediaPlayer.PlaybackState.PlayingState),
+            ):
+                window.sidebar_history_button.click()
+                listing = window.history_results
+                for skin in ("default", "excel"):
+                    window._set_skin(skin)
+                    self.assertEqual(listing.count(), 2)
+                    markers = []
+                    for index in range(listing.count()):
+                        item = listing.item(index)
+                        page = item.data(Qt.ItemDataRole.UserRole).page_number
+                        markers.append((page, window.search_result_play_indicators[id(item)]))
+                    for active, expected in cases:
+                        with self.subTest(skin=skin, track=active.track_id):
+                            window.current_track = active
+                            window.active_play_id = active.playback_id
+                            window._update_library_playing_indicator()
+                            lit = [p for p, marker in markers if "transparent" not in marker.styleSheet()]
+                            self.assertEqual(lit, expected)
+            app.processEvents()
+
     def test_history_search_filters_only_history_as_you_type(self):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as directory:

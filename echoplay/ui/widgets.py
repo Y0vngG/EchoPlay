@@ -60,6 +60,9 @@ from PySide6.QtWidgets import (
 )
 
 
+from echoplay.ui.icons import _draw_control_icon
+
+
 class ButtonPointerState(QObject):
     """Track a single hovered button, including when Qt misses a leave event."""
 
@@ -153,7 +156,7 @@ class DiscoveryCard(QAbstractButton):
         colors = window._theme_colors()
         excel = window.skin == "excel"
         dark = window.theme == "dark"
-        ink = self.tint.lighter(145) if dark else self.tint
+        ink = (self.tint.lighter(145) if dark else self.tint) if self.tint.isValid() else QColor(colors["accent"])
         hover = self.highlighted()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -170,6 +173,9 @@ class DiscoveryCard(QAbstractButton):
                 p.setPen(Qt.PenStyle.NoPen)
                 p.drawRoundedRect(self.rect(), 10, 10)
 
+        self._paint_content(p, colors, excel, ink)
+
+    def _paint_content(self, p, colors, excel, ink):
         compact = self.width() < 165
         x = 10 if compact else 18
         if self.width() >= 135:
@@ -203,6 +209,83 @@ class DiscoveryCard(QAbstractButton):
         p.setFont(font)
         p.setPen(QColor(colors["foreground"]))
         p.drawText(x, 0, self.width() - x, self.height(), Qt.AlignmentFlag.AlignVCenter, self.text())
+
+
+class RecommendationCard(DiscoveryCard):
+    playRequested = Signal()
+
+    def __init__(self):
+        super().__init__("", QColor(), action="打开")
+        self.subtitle = ""
+        self.target = None
+        self.symbol = "playlist"
+        self._play_pressed = False
+        self._play_hovered = False
+
+    def play_rect(self):
+        return QRect(self.width() - 40, (self.height() - 36) // 2, 36, 36)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove, QEvent.Type.HoverLeave, QEvent.Type.Hide):
+            hovered = (kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove)
+                       and self.play_rect().contains(event.position().toPoint()))
+            if hovered != self._play_hovered:
+                self._play_hovered = hovered
+                self.update(self.play_rect())
+        return super().event(event)
+
+    def mousePressEvent(self, event):
+        self._play_pressed = (event.button() == Qt.MouseButton.LeftButton
+                              and self.play_rect().contains(event.position().toPoint()))
+        if self._play_pressed:
+            self.setDown(True)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._play_pressed and event.button() == Qt.MouseButton.LeftButton:
+            self._play_pressed = False
+            self.setDown(False)
+            event.accept()
+            if self.play_rect().contains(event.position().toPoint()):
+                self.playRequested.emit()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _paint_content(self, p, colors, excel, ink):
+        x = 8 if excel else 14
+        if self.width() >= 130:
+            p.save()
+            p.translate(x, self.height() / 2 - 12)
+            _draw_control_icon(p, self.symbol, ink)
+            p.restore()
+            x += 34
+        width = max(0, self.play_rect().left() - x - 2)
+        if self.property("pointerHover"):
+            p.save()
+            if self._play_hovered:
+                inset = 5 if self._play_pressed else 4
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(ink.darker(120) if self._play_pressed else ink)
+                p.drawEllipse(QRectF(self.play_rect()).adjusted(inset, inset, -inset, -inset))
+                ink = QColor("#ffffff")
+            p.translate(self.play_rect().left() + 7, self.height() / 2 - 11)
+            p.scale(22 / 24, 22 / 24)
+            _draw_control_icon(p, "play", ink)
+            p.restore()
+        font = self.font()
+        for text, offset, size, color in (
+            (self.text(), -21, 13 if excel else 15, "foreground"),
+            (self.subtitle, 1, 12, "muted"),
+        ):
+            font.setPixelSize(size)
+            font.setBold(offset < 0)
+            p.setFont(font)
+            p.setPen(QColor(colors[color]))
+            label = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, width)
+            p.drawText(x, self.height() // 2 + offset, width, 20, Qt.AlignmentFlag.AlignVCenter, label)
 
 
 class AddToLibraryButton(QPushButton):
@@ -1737,7 +1820,9 @@ class LibraryCollectionList(SmoothScrollListWidget):
         self._row_animation.setEndValue(1.0)
         self._row_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._row_animation.valueChanged.connect(lambda _: self.viewport().update())
-        self._drag_scroll = QTimer(self, interval=90)
+        self._drag_scroll = QTimer(self, interval=16)
+        self._drag_step = 0
+        self._drag_distance = 0
         self._drag_scroll.timeout.connect(self._scroll_while_dragging)
 
     def mousePressEvent(self, event):
@@ -1758,9 +1843,9 @@ class LibraryCollectionList(SmoothScrollListWidget):
             super().mouseMoveEvent(event)
             return
         self._drag_point = point
+        self._scroll_animation.stop()
         self._update_drop_row()
-        if not self._drag_scroll.isActive():
-            self._drag_scroll.start()
+        self._update_drag_scroll()
         event.accept()
 
     def mouseReleaseEvent(self, event):
@@ -1770,7 +1855,9 @@ class LibraryCollectionList(SmoothScrollListWidget):
 
         source = self._drag_item.row()
         point = event.position().toPoint()
-        inside = self.viewport().rect().contains(point)
+        # Allow a small overshoot when releasing at either end of the list.
+        margin = self._drag_margin() if source > 0 else 0
+        inside = self.viewport().rect().adjusted(0, -margin, 0, margin).contains(point)
         if source > 0 and self._drop_row is not None and inside:
             self._drag_point = point
             self._update_drop_row()
@@ -1787,6 +1874,7 @@ class LibraryCollectionList(SmoothScrollListWidget):
         self._drag_item = QPersistentModelIndex()
         self._drop_row = None
         self._drag_scroll.stop()
+        self._drag_step = self._drag_distance = 0
         self._row_animation.stop()
         self._offsets_from.clear()
         self._offsets_to.clear()
@@ -1844,20 +1932,53 @@ class LibraryCollectionList(SmoothScrollListWidget):
             self._offsets_to = dict.fromkeys(range(source + 1, target), -height)
         self._row_animation.start()
 
+    def _drag_margin(self):
+        return min(self.viewport().height() // 3, max(40, self.sizeHintForRow(0)))
+
+    def _update_drag_scroll(self):
+        viewport = self.viewport()
+        bar = self.verticalScrollBar()
+        margin = self._drag_margin()
+        x, y = self._drag_point.x(), self._drag_point.y()
+        step = 0
+        if margin and -8 <= x < self.width() + 8:
+            distance = max(0, min(y, viewport.height() - 1 - y))
+            if distance < margin:
+                speed = 1 + round(8 * (1 - distance / margin) ** 2)
+                if y < margin and bar.value() > bar.minimum():
+                    step = -speed
+                elif y >= viewport.height() - margin and bar.value() < bar.maximum():
+                    step = speed
+        if step * self._drag_step <= 0:
+            self._drag_distance = 0
+        self._drag_step = step
+        if not step:
+            self._drag_scroll.stop()
+        elif not self._drag_scroll.isActive():
+            self._drag_scroll.start()
+
     def _scroll_while_dragging(self):
         if (not self._drag_item.isValid() or not self.isVisible()
                 or not QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
             self._clear_drag()
             return
-        if not self.viewport().rect().contains(self._drag_point):
+        bar = self.verticalScrollBar()
+        step = self._drag_step
+        if getattr(self, "_worksheet_scroll", False):
+            # Accumulate sub-row motion before the worksheet snaps to its grid.
+            self._drag_distance += abs(step)
+            height = ExcelSheetStack.cell_height
+            if self._drag_distance < height:
+                return
+            self._drag_distance -= height
+            step = height if step > 0 else -height
+        previous = bar.value()
+        bar.setValue(previous + step)
+        if bar.value() == previous:
+            self._drag_scroll.stop()
             return
-        y = self._drag_point.y()
-        margin = 12
-        direction = -1 if y < margin else 1 if y >= self.viewport().height() - margin else 0
-        if direction:
-            bar = self.verticalScrollBar()
-            bar.setValue(bar.value() + direction * self.sizeHintForRow(0))
-            self._update_drop_row()
+        self._update_drop_row()
+        self._update_drag_scroll()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -2260,12 +2381,16 @@ def _library_columns(rect: QRect, *, menu_width=ExcelLibraryListWidget.menu_widt
     )
 
 
+_WORKSHEET_TRACK_INSET = 10  # 1 px margin, 3 px playback marker, 6 px gap
+
+
 def _worksheet_library_metadata(rect: QRect):
     height = ExcelSheetStack.cell_height
     top = rect.top() + (rect.height() - 2 * height) // 2 + height
-    left = rect.left() + 4
+    left = rect.left() + _WORKSHEET_TRACK_INSET
     duration = rect.right() - 65
-    uploader = left + max(0, duration - left) * 55 // 100
+    column_start = rect.left() + 4
+    uploader = column_start + max(0, duration - column_start) * 55 // 100
     return (
         QRect(left, top, max(0, uploader - left), height),
         QRect(uploader, top, max(0, duration - uploader - 8), height),
@@ -2326,8 +2451,9 @@ class LibraryTrackDelegate(QStyledItemDelegate):
 
         content = listing.row_content_rect(rect)
         line_height = ExcelSheetStack.cell_height
-        text_rect = QRect(content.left() + 4, rect.top() + (rect.height() - 2 * line_height) // 2,
-                          max(0, content.width() - 5), line_height)
+        text_rect = content.adjusted(_WORKSHEET_TRACK_INSET, 0, -1, 0)
+        text_rect.setHeight(line_height)
+        text_rect.moveTop(rect.top() + (rect.height() - 2 * line_height) // 2)
         title_font = QFont(option.font)
         title_font.setWeight(QFont.Weight.DemiBold)
         alignment = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -2523,9 +2649,9 @@ class SearchResultRow(QFrame):
 
     cover_sizes = (QSize(104, 58), QSize(92, 52))
 
-    def __init__(self, parent=None, *, show_excel_add_button=True):
+    def __init__(self, parent=None, *, show_add_button=True):
         super().__init__(parent)
-        self._show_excel_add_button = show_excel_add_button
+        self._show_add_button = show_add_button
 
     def set_menu_highlight(self, enabled):
         self.setProperty("menuHighlight", enabled)
@@ -2567,7 +2693,7 @@ class SearchResultRow(QFrame):
         self.setMaximumHeight(56 if excel else 16777215)
         self.metadata.setVisible(not excel)
         self.metadata_layout.setContentsMargins(4 if excel else 0, 0, 0, 0)
-        self.button.setVisible(not excel or self._show_excel_add_button)
+        self.button.setVisible(self._show_add_button)
         self.button.setSizePolicy(QSizePolicy.Policy.Minimum,
                                   QSizePolicy.Policy.Expanding if excel else QSizePolicy.Policy.Fixed)
         if not excel:
@@ -2609,7 +2735,7 @@ class SearchResultRow(QFrame):
             width = self.reference.width() // 6
         self.cover_cell.setFixedWidth(width)
         if self.excel:
-            if self._show_excel_add_button:
+            if self._show_add_button:
                 # Keep the button at the last two columns when the list has a scrollbar.
                 cell = grid.cellRect(1, 10)
                 left = self.mapFrom(self.reference, QPoint(cell.left() - 1, 0)).x()

@@ -499,6 +499,13 @@ class PlaybackQueueTests(unittest.TestCase):
             window._set_skin(skin)
             self.app.processEvents()
             button = window.playback_speed_button
+            width = button.width()
+            for rate, action in window.playback_rate_actions.items():
+                action.trigger()
+                self.app.processEvents()
+                self.assertEqual(button.width(), width)
+                self.assertEqual(button.text(), action.text())
+                self.assertGreaterEqual(width, button.fontMetrics().horizontalAdvance(button.text()) + 8)
             QTest.mouseClick(button, Qt.MouseButton.LeftButton)
             self.app.processEvents()
             self.assertTrue(window.playback_rate_menu.isVisible())

@@ -10,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
 from PySide6.QtGui import QColor, QCursor, QEnterEvent, QHoverEvent, QWheelEvent
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QInputDialog, QMenu, QMessageBox
 
@@ -155,6 +156,49 @@ class LibraryArtistTests(unittest.TestCase):
                 self.assertLess(sidebar._offset_for_row(2), 0)
                 QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=last.bottomLeft() + QPoint(6, 0))
                 self.assertEqual(self.store.list_playlists(favorites=favorites), original)
+
+    def test_drag_scrolls_at_both_edges_and_stops_in_center(self):
+        window = self.window
+        sidebar = window.library_playlist_list
+        viewport = sidebar.viewport()
+        bar = sidebar.verticalScrollBar()
+        for skin, favorites in (("default", False), ("excel", True)):
+            with self.subTest(skin=skin):
+                window._set_skin(skin)
+                window.library_browse_modes.button(2 if favorites else 0).click()
+                for index in range(40):
+                    self.store.create_playlist(f"List {index}", favorites=favorites)
+                window._refresh_library_playlists()
+                self.app.processEvents()
+                original = self.store.list_playlists(favorites=favorites)
+                bar.setValue(0)
+                x = viewport.rect().center().x()
+                start = sidebar.visualItemRect(sidebar.item(1)).center()
+                QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+                bottom = QPoint(x, viewport.height() + 5)
+                try:
+                    QTest.mouseMove(viewport, QPoint(x, viewport.height() - 18))
+                    QTest.qWait(240)
+                    self.assertGreater(bar.value(), 0)
+                    QTest.mouseMove(viewport, viewport.rect().center())
+                    stopped = bar.value()
+                    QTest.qWait(70)
+                    self.assertEqual(bar.value(), stopped)
+                    QTest.mouseMove(viewport, QPoint(x, -5))
+                    QTest.qWait(180)
+                    self.assertEqual(bar.value(), 0)
+                    self.assertEqual(sidebar._drop_row, 1)
+                    QTest.mouseMove(viewport, bottom)
+                    for _ in range(300):
+                        if not sidebar._drag_scroll.isActive():
+                            break
+                        sidebar._scroll_while_dragging()
+                    self.assertEqual(bar.value(), bar.maximum())
+                    self.assertEqual(sidebar._drop_row, sidebar.count())
+                finally:
+                    QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=bottom)
+                self.assertFalse(sidebar._drag_scroll.isActive())
+                self.assertEqual(self.store.list_playlists(favorites=favorites), original[1:] + original[:1])
 
     def test_switch_uses_the_playlist_sidebar_and_sorts_artists_and_their_tracks(self):
         window = self.window
@@ -375,6 +419,218 @@ class LibraryArtistTests(unittest.TestCase):
         self.assertEqual(reopened.list_favorites()[0].video_title, track.title)
         self.assertEqual(reopened.list_playlist_tracks(self.playlist_id), [track])
 
+    def test_discovery_recommends_played_playlists_and_current_favorites(self):
+        window = self.window
+        track = self.tracks[4]
+        other = self.store.create_playlist("Other")
+        self.store.add_track_to_playlist(other, track)
+        window._refresh_library_playlists()
+        window.library_playlist_list.setCurrentRow(1)
+        window.play_library_track(window.library_items.item(0))
+        self.assertEqual(self.store.discovery_recommendations(), [(None, "全部歌曲", len(self.tracks))])
+        window.pending_play_id = None
+        window.active_play_id = track.playback_id
+        window._on_playback_state_changed(QMediaPlayer.PlaybackState.PlayingState)
+        self.assertEqual(self.store.list_playback_history(), [])
+        self.store.record_playlist_playback(other, track)
+        self.store.record_playlist_playback(self.playlist_id, track)
+        self.assertEqual([key for key, _, _ in LibraryStore(self.store.path).discovery_recommendations()],
+                         [self.playlist_id, other, None])
+        self.store.add_favorite(track)
+        self.store.rename_favorite(track, "Renamed")
+        window.search_nav_button.click()
+        for skin in ("default", "excel", "default"):
+            window._set_skin(skin)
+            self.app.processEvents()
+            cards = [card for card in window.recommendation_cards if card.isVisible()]
+            self.assertEqual([card.text() for card in cards], ["收藏", "Other", "全部歌曲", "Renamed"])
+            self.assertEqual(cards[0].width(), window.discovery_cards[0].width())
+        cards[1].click()
+        self.assertEqual(window.selected_library_playlist_id, other)
+        self.assertTrue(window.library_tab.isVisible())
+        window.search_nav_button.click()
+        cards[3].click()
+        self.assertTrue(window.favorite_results.isVisible())
+        self.assertEqual(window.current_track.title, "Renamed")
+        self.store.remove_favorites([track])
+        self.store.delete_playlist(other)
+        window.search_nav_button.click()
+        self.assertEqual(window.recommendation_count, 2)
+        window.search_input.setText("test")
+        self.assertFalse(window.recommendation_heading.isVisible())
+
+    def test_all_songs_moves_with_recent_playlist_and_favorite_plays(self):
+        window = self.window
+        track = self.tracks[4]
+        self.store.add_favorite(track)
+        self.store.record_playlist_playback(self.playlist_id, track)
+        window.library_playlist_list.setCurrentRow(1)
+        window.search_nav_button.click()
+        cards = window.recommendation_cards
+
+        def started():
+            window.pending_play_id = None
+            window.active_play_id = window.current_track.playback_id
+            window._on_playback_state_changed(QMediaPlayer.PlaybackState.PlayingState)
+
+        self.assertEqual(cards[1].text(), "全部歌曲")
+        cards[1].playRequested.emit()
+        self.assertEqual(len(window.playlist), len(self.tracks))
+        self.assertEqual(window.current_track, window.playlist[0])
+        self.assertEqual(cards[1].text(), "全部歌曲")
+        started()
+        self.assertEqual(cards[0].text(), "全部歌曲")
+        cards[2].playRequested.emit()
+        started()
+        self.assertEqual([card.text() for card in cards[:3]], [track.title, "全部歌曲", "收藏"])
+        cards[2].playRequested.emit()
+        started()
+        self.assertEqual([card.text() for card in cards[:3]], ["收藏", track.title, "全部歌曲"])
+        self.assertEqual([title for _, title, _ in LibraryStore(self.store.path).discovery_recommendations()],
+                         ["收藏", track.title, "全部歌曲"])
+        cards[2].click()
+        self.assertIsNone(window.selected_library_playlist_id)
+        self.assertEqual(window.library_items.count(), len(self.tracks))
+
+    def test_recommendation_play_icon_only_on_hover_and_keeps_discovery_open(self):
+        window = self.window
+        self.store.record_playlist_playback(self.playlist_id, self.tracks[4])
+        video = Track("BVseries", "Series", "UP", "30:00", "", "", page_count=3)
+        self.store.add_favorite(video)
+        self.store.save_favorite_progress(video, 2, 45_000)
+        window.search_nav_button.click()
+        playlist, all_songs, favorite = window.recommendation_cards[:3]
+        def move_to(widget):
+            QTest.mouseMove(window.windowHandle(), widget.mapTo(window, widget.rect().center()))
+
+        for skin in ("default", "excel"):
+            window._set_skin(skin)
+            self.app.processEvents()
+            for card in (playlist, all_songs, favorite):
+                self.assertEqual(card.toolTip(), "")
+                point = card.play_rect().center()
+                def icon_color():
+                    pixmap = card.grab()
+                    return pixmap.toImage().pixelColor(point * pixmap.devicePixelRatio())
+                move_to(window.search_nav_button)
+                background = icon_color()
+                move_to(card)
+                self.assertEqual(icon_color().name(), window._theme_colors()["accent"])
+                QTest.mouseMove(window.windowHandle(), card.mapTo(window, point))
+                self.assertEqual(icon_color().name(), "#ffffff")
+                move_to(card)
+                self.assertEqual(icon_color().name(), window._theme_colors()["accent"])
+                QTest.mouseMove(window.windowHandle(), card.mapTo(window, point))
+                QTest.mouseClick(card, Qt.MouseButton.LeftButton, pos=point)
+                self.assertTrue(window.discovery_row.isVisible())
+                move_to(window.search_nav_button)
+                self.assertNotEqual(icon_color().name(), window._theme_colors()["accent"])
+                self.assertNotEqual(background.name(), window._theme_colors()["accent"])
+                if card is playlist:
+                    self.assertEqual(window._playback_library_scope, self.playlist_id)
+                    self.assertEqual(window.current_track, self.tracks[4])
+                elif card is all_songs:
+                    self.assertIsNone(window._playback_library_scope)
+                    self.assertEqual(window.current_track, window.playlist[0])
+                else:
+                    self.assertEqual(window.current_track.page_number, 2)
+                    self.assertEqual(window._favorite_resume_ms, 45_000)
+
+    def test_favorite_collection_resumes_last_part_and_respects_explicit_selection(self):
+        window = self.window
+        root = Track("BVseries", "Series", "UP", "09:00", "", "", page_count=3)
+        pages = [replace(root, page_number=i, part_title=f"Part {i}") for i in range(1, 4)]
+        self.store.add_favorite(root)
+        window.library_browse_modes.button(2).click()
+        item = window.favorite_results.item(0)
+        window._search_result_pages_loaded(item, pages)
+        parts = window.search_result_page_lists[id(item)]
+        parts.itemDoubleClicked.emit(parts.item(1))
+        window.pending_play_id = None
+        window.active_play_id = pages[1].playback_id
+        player = window.media_player
+        with patch.object(player, "position", return_value=62_345), patch.object(player, "duration", return_value=180_000):
+            window.stop_playback()
+        self.assertEqual(LibraryStore(self.store.path).favorite_progress(root), (2, 62_345))
+        window.play_search_result(item)
+        self.assertEqual(window.current_track, pages[1])
+        self.assertEqual(window.playlist, pages)
+        window.pending_play_id = None
+        window.active_play_id = pages[1].playback_id
+        with patch.object(player, "duration", return_value=180_000), patch.object(player, "setPosition") as seek:
+            with patch.object(player, "isSeekable", return_value=False):
+                window._on_duration_changed(180_000)
+                seek.assert_not_called()
+            with patch.object(player, "isSeekable", return_value=True):
+                with patch.object(player, "mediaStatus", return_value=QMediaPlayer.MediaStatus.LoadingMedia):
+                    window._on_seekable_changed(True)
+                    seek.assert_not_called()
+                with patch.object(player, "mediaStatus", return_value=QMediaPlayer.MediaStatus.LoadedMedia):
+                    window._on_media_status_changed(QMediaPlayer.MediaStatus.LoadedMedia)
+                    window._on_seekable_changed(True)
+                seek.assert_called_once_with(62_345)
+        parts.itemDoubleClicked.emit(parts.item(0))
+        self.assertEqual(window.current_track, pages[0])
+        self.assertEqual(window._favorite_resume_ms, 0)
+        window.pending_play_id = None
+        window.active_play_id = pages[0].playback_id
+        window._on_media_status_changed(QMediaPlayer.MediaStatus.EndOfMedia)
+        self.assertEqual(self.store.favorite_progress(root), (2, 0))
+        self.assertEqual(window.current_track, pages[1])
+        self.assertEqual(window._playing_favorite, root)
+        window._play_track(pages[2])
+        window.pending_play_id = None
+        window.active_play_id = pages[2].playback_id
+        window._on_media_status_changed(QMediaPlayer.MediaStatus.EndOfMedia)
+        self.assertIsNone(self.store.favorite_progress(root))
+
+    def test_favorite_resume_before_page_metadata_arrives(self):
+        window = self.window
+        root = Track("BVseries", "Series", "UP", "30:00", "", "https://www.bilibili.com/video/BVseries/?p=1")
+        self.store.add_favorite(root)
+        self.store.save_favorite_progress(root, 3, 15_000)
+        window.library_browse_modes.button(2).click()
+        item = window.favorite_results.item(0)
+        window.play_search_result(item)
+        self.assertEqual(window.current_track.page_number, 3)
+        self.assertTrue(window.current_track.page_url.endswith("?p=3"))
+        self.assertEqual(window._favorite_resume_ms, 15_000)
+        pages = [replace(root, page_number=i, page_count=3) for i in range(1, 4)]
+        window._search_result_pages_prefetched(item, pages)
+        self.assertEqual(window.playlist, pages)
+        self.assertEqual(window.current_track, pages[2])
+        window.stop_playback()
+        self.assertEqual(self.store.favorite_progress(root), (3, 15_000))
+
+    def test_long_favorite_progress_survives_cache_cleanup_and_is_isolated(self):
+        window = self.window
+        track = Track("BVlong", "Long", "UP", "60:00", "", "", page_count=1)
+        self.store.add_favorite(track)
+        window.library_browse_modes.button(2).click()
+        item = window.favorite_results.item(0)
+        window.play_search_result(item)
+        window.pending_play_id = None
+        window.active_play_id = track.playback_id
+        player = window.media_player
+        with patch.object(player, "position", return_value=70_000), patch.object(player, "duration") as duration:
+            duration.return_value = 180_000
+            window._on_playback_state_changed(QMediaPlayer.PlaybackState.PausedState)
+            self.assertIsNone(self.store.favorite_progress(track))
+            duration.return_value = 3_600_000
+            window._favorite_save_at = 0
+            window._on_position_changed(70_000)
+            self.assertEqual(self.store.favorite_progress(track), (1, 70_000))
+            window.stop_playback()
+        window.settings_cache_clear.click()
+        window.play_search_result(item)
+        self.assertEqual(window._favorite_resume_ms, 70_000)
+        window.stop_playback()
+        window._request_play_track(track, record_history=True)
+        self.assertEqual(window._favorite_resume_ms, 0)
+        self.assertEqual(self.store.favorite_progress(track), (1, 70_000))
+        self.store.remove_favorites([track])
+        self.assertIsNone(self.store.favorite_progress(track))
+
     def test_favorite_collection_click_loads_and_toggles_details_like_search(self):
         window = self.window
         collection = Track("BVCollection", "自定义收藏名称", "UP", "06:00", "", "", page_count=2)
@@ -419,7 +675,7 @@ class LibraryArtistTests(unittest.TestCase):
                 window._set_skin(skin)
                 self.app.processEvents()
                 self.assertTrue(panel.isVisible())
-                self.assertEqual(row.button.isHidden(), skin == "excel")
+                self.assertTrue(row.button.isHidden())
                 if skin == "excel":
                     self.assertGreater(row.badge.geometry().right(), row.width() * 0.9)
                 expanded_height = listing.visualItemRect(item).height()

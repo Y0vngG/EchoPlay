@@ -122,6 +122,7 @@ from echoplay.ui.settings import SettingsMixin
 from echoplay.ui.theme import ThemeMixin
 from echoplay.ui.widgets import (
     DiscoveryCard,
+    RecommendationCard,
     ExcelCellPanel,
     ExcelDetailListWidget,
     LibraryCollectionList,
@@ -165,6 +166,7 @@ _BVID_PATTERN = re.compile(r"BV[0-9A-Za-z]{10}")
 _PLAYBACK_INFO_MIN_WIDTH = 112
 _LOOP_ICONS = {"列表循环": "repeat_all", "单曲循环": "repeat_one"}
 _PLAYBACK_RATES = (2.5, 2.0, 1.75, 1.5, 1.25, 1.0)
+_LONG_VIDEO_MS = 10 * 60 * 1000
 _LIBRARY_COVER_RETRY_SECONDS = 15
 _BILIBILI_TIMEZONE = timezone(timedelta(hours=8))
 _CREATOR_RETRY_MS = 800
@@ -322,7 +324,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._playback_uses_library_scope = False
         self._playback_library_scope: int | str | _FavoritesScope | None = None
         self._playback_result_tracks: tuple[Track, ...] | None = None
-        self._pending_result_playback_item: QListWidgetItem | None = None
+        self._playing_favorite: Track | None = None
+        self._favorite_completed = False
+        self._favorite_resume_ms = 0
+        self._favorite_save_at = 0.0
+        self._pending_result_playback_item: QListWidgetItem | Track | None = None
         # An empty tail stays visible as an empty queue until the next round.
         self._playback_queue_tail: list[tuple[str, int, bool]] | None = None
         self._shuffle_playlist_ids: set[tuple[str, int, bool]] = set()
@@ -590,12 +596,12 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                                   self.library_excel_layout, self.subscriptions_grid),
             self.library_playlist_list, self.add_playlist_button,
             self.settings_excel_scroll, (self.taskbar_icon_group, self.skin_option_group),
-            self.discovery_cards,
+            (*self.discovery_cards, *self.recommendation_cards),
         )
         self._setup_shortcuts()
         self._apply_theme()
         self._sync_cache_monitor()
-        self.media_player.seekableChanged.connect(self.progress_slider.setEnabled)
+        self.media_player.seekableChanged.connect(self._on_seekable_changed)
         self.progress_slider.setEnabled(False)
         self.refresh_library()
         self._size_initial_window_for_playback_status()
@@ -1115,12 +1121,25 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         )
         self.discovery_row = QWidget()
         self.discovery_grid = ExcelPageGrid(self.discovery_row, None)
-        self.discovery_grid.setSpacing(12)
+        self.discovery_heading = QLabel("榜单")
+        self.recommendation_heading = QLabel("推荐")
+        for row, label in ((0, self.discovery_heading), (2, self.recommendation_heading)):
+            label.setFixedHeight(ExcelSheetStack.cell_height)
+            self.discovery_grid.addWidget(label, row, 0, 1, 12)
         for column in range(12):
             self.discovery_grid.setColumnStretch(column, 1)
         for index, card in enumerate(self.discovery_cards):
-            self.discovery_grid.addWidget(card, 0, 4 * index, 1, 4)
-        self.discovery_row.setFixedHeight(88)
+            self.discovery_grid.addWidget(card, 1, 4 * index, 1, 4)
+        self.recommendation_cards = tuple(RecommendationCard() for _ in range(7))
+        for index, card in enumerate(self.recommendation_cards):
+            self.discovery_grid.addWidget(card, 3 + index // 3, 4 * (index % 3), 1, 4)
+            card.clicked.connect(lambda checked=False, button=card: self._open_recommendation(button.target))
+            card.playRequested.connect(lambda button=card: self._play_recommendation(button.target))
+        self.recommendation_tail = [QLabel() for _ in range(8)]
+        for cell in self.recommendation_tail:
+            cell.setObjectName("excelSearchBlankCell")
+            cell.hide()
+        self._refresh_recommendations()
         self.discovery_cards[0].clicked.connect(self._open_music_chart)
         for card in self.discovery_cards[1:]:
             card.clicked.connect(lambda checked=False, platform=card.text(): self._open_platform_charts(platform))
@@ -1542,12 +1561,88 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self.search_default_layout.addWidget(self.discovery_row)
             self.search_default_layout.addWidget(self.results, 1)
             self.search_default_layout.addWidget(self.music_charts, 1)
-        self.discovery_row.setFixedHeight(2 * ExcelSheetStack.cell_height if excel else 88)
-        self.discovery_grid.setSpacing(0 if excel else 12)
-        if not excel:
-            self.discovery_grid.set_column_edges(None)
+        self._layout_discovery_cards(excel)
         self.search_tab.setCurrentIndex(int(excel))
         self._sync_discovery_controls()
+
+    def _layout_discovery_cards(self, excel: bool):
+        for label in (self.discovery_heading, self.recommendation_heading):
+            label.setObjectName("excelSearchTitleCell" if excel else "discoveryHeading")
+            label.setContentsMargins(4 if excel else 0, 0, 0, 0)
+        spacing = 0 if excel else 12
+        self.discovery_grid.setSpacing(spacing)
+        card_height = 2 * ExcelSheetStack.cell_height if excel else 88
+        self.discovery_grid.setRowMinimumHeight(1, card_height)
+        rows = (self.recommendation_count + 2) // 3
+        empty_columns = 4 * (3 * rows - self.recommendation_count) if excel else 0
+        for index, cell in enumerate(self.recommendation_tail):
+            if index < empty_columns:
+                self.discovery_grid.addWidget(cell, 2 + rows, 11 - index)
+            cell.setVisible(index < empty_columns)
+        height = 2 * self.discovery_heading.height() + card_height
+        recommendation_height = 2 * ExcelSheetStack.cell_height if excel else 60
+        height += rows * recommendation_height
+        self.discovery_row.setFixedHeight(height + spacing * (2 + rows))
+        if not excel:
+            self.discovery_grid.set_column_edges(None)
+
+    def _refresh_recommendations(self):
+        try:
+            entries = self.store.discovery_recommendations()
+        except sqlite3.Error:
+            logging.getLogger("echoplay.library").exception("Could not read discovery recommendations")
+            entries = [(None, "全部歌曲", 0)]
+        self.recommendation_count = len(entries)
+        for index, card in enumerate(self.recommendation_cards):
+            card.setVisible(index < len(entries))
+            if index < len(entries):
+                card.target, title, count = entries[index]
+                if isinstance(card.target, Track):
+                    card.symbol = "bookmark"
+                    card.subtitle = "收藏" + (f" · {card.target.author}" if card.target.author else "")
+                else:
+                    card.symbol = "music_note" if card.target is None else "playlist"
+                    card.subtitle = f"{'曲库' if card.target is None else '歌单'} · {count} 首"
+                card.setText(title)
+                card.setAccessibleName(f"{title}，{card.subtitle}")
+                card.update()
+        self._layout_discovery_cards(self.skin == "excel")
+
+    def _play_recommendation(self, target):
+        if isinstance(target, Track):
+            part = self._favorite_resume_part(target, self._cached_video_pages(target.bvid))
+            if part:
+                self._play_result_track(part, None, favorite=target)
+                return
+            track, scope = target, _FavoritesScope(None)
+        else:
+            tracks = self._list_library_tracks(target)
+            if not tracks:
+                if target is None:
+                    self._open_recommendation(None)
+                else:
+                    self._refresh_recommendations()
+                return
+            track, scope = tracks[0], target
+        self._request_play_track(track, require_library=True, from_library_view=True, source_scope=scope)
+
+    def _open_recommendation(self, target):
+        favorite = isinstance(target, Track)
+        self._set_library_browse_mode(_LibraryMode.FAVORITES if favorite else _LibraryMode.PLAYLISTS)
+        self.library_filter.clear()
+        self._set_library_collection_id(None if favorite else target)
+        self._refresh_library_playlists()
+        self.refresh_library(contents_changed=False)
+        self._open_library_view()
+        if favorite:
+            listing = self.favorite_results
+            for index in range(listing.count()):
+                item = listing.item(index)
+                if item.data(Qt.ItemDataRole.UserRole).playlist_id == target.playlist_id:
+                    listing.setCurrentItem(item)
+                    listing.scrollToItem(item)
+                    self.play_library_track(item)
+                    break
 
     def show_search_result_context_menu(self, position):
         listing = self.sender() or self.results
@@ -2317,9 +2412,30 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             widget.show()
 
     def play_library_track(self, item: QListWidgetItem):
+        track = item.data(Qt.ItemDataRole.UserRole)
+        if item.listWidget() is self.favorite_results:
+            part = self._favorite_resume_part(track, self.search_result_pages.get(id(item)))
+            if part:
+                self._play_result_track(part, item)
+                return
         self._request_play_track(
-            item.data(Qt.ItemDataRole.UserRole), require_library=True, from_library_view=True,
+            track, require_library=True, from_library_view=True, source_scope=self._library_view_scope(),
         )
+
+    def _favorite_resume_part(self, track, pages):
+        if track.is_local or track.is_standalone or track.page_count == 1:
+            return None
+        if self._playing_favorite and self._playing_favorite.playlist_id == track.playlist_id:
+            self._save_favorite_position()
+        progress = self._read_favorite_progress(track)
+        if not progress:
+            return None
+        page, _ = progress
+        if pages and not any(part.page_number == page for part in pages):
+            page = track.page_number
+        if page == track.page_number and (track.page_count or 0) <= 1 and len(pages or ()) <= 1:
+            return None
+        return replace(track, page_number=page, page_url=f"https://www.bilibili.com/video/{track.bvid}/?p={page}")
 
     def _request_play_track(
         self,
@@ -2329,26 +2445,35 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         record_history: bool = False,
         queue_tail: list[tuple[str, int, bool]] | None = None,
         from_library_view: bool = False,
+        source_scope: int | str | _FavoritesScope | None = None,
         result_tracks: tuple[Track, ...] | None = None,
+        favorite: Track | None = None,
     ):
         if not track:
             return
         already_loading = self.pending_play_id == track.playback_id
         follows_view = self._playback_follows_library_view()
-        view_scope = self._library_view_scope()
+        view_scope = source_scope if from_library_view else self._library_view_scope()
         if require_library and follows_view and isinstance(view_scope, _FavoritesScope):
             from_library_view = True
         scope = view_scope if from_library_view or follows_view else self._playback_library_scope
         favorites = isinstance(scope, _FavoritesScope)
+        if (not (from_library_view or record_history or require_library)
+                and self._playing_favorite and track.bvid == self._playing_favorite.bvid):
+            favorite = self._playing_favorite
         if require_library and not already_loading:
             library_track = self.store.get_favorite(track) if favorites else self.store.get_track(track)
             if library_track is None:
                 self._notify_library_change("该音频已取消收藏。" if favorites else "该分P已不在曲库中，无法播放。")
                 return
             track = library_track
+        if require_library and favorites and not track.is_local:
+            favorite = track
         if already_loading:
+            if self._playing_favorite != favorite:
+                self._set_favorite_source(favorite, track)
             source_changed = self._update_playback_source(
-                from_library_view, from_search=record_history, result_tracks=result_tracks,
+                from_library_view, view_scope, from_search=record_history, result_tracks=result_tracks,
             )
             self._record_current_play_in_history = record_history
             if source_changed:
@@ -2366,8 +2491,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self._next_audio_prefetch.cancel()
             self._next_audio_prefetch = None
         self.stop_playback(update_status=False)
+        self._set_favorite_source(favorite, track)
         self._update_playback_source(
-            from_library_view, from_search=record_history, result_tracks=result_tracks,
+            from_library_view, view_scope, from_search=record_history, result_tracks=result_tracks,
         )
         self.pending_play_id = track.playback_id
         self._load_playback_playlist()
@@ -2417,11 +2543,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self.media_player.play()
 
     def _update_playback_source(
-        self, from_library_view: bool, *, from_search: bool, result_tracks: tuple[Track, ...] | None,
+        self, from_library_view: bool, view_scope, *, from_search: bool, result_tracks: tuple[Track, ...] | None,
     ) -> bool:
         if not from_library_view and not from_search:
             return False
-        library_scope = self._library_view_scope() if from_library_view else None
+        library_scope = view_scope if from_library_view else None
         changed = (
             self._playback_uses_library_scope != from_library_view
             or self._playback_library_scope != library_scope
@@ -2654,7 +2780,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             (player.mediaStatusChanged, self._on_media_status_changed),
             (player.bufferProgressChanged, self._on_media_buffer_progress),
             (player.errorOccurred, self._on_media_error),
-            (player.seekableChanged, self.progress_slider.setEnabled),
+            (player.seekableChanged, self._on_seekable_changed),
         )
         for signal, callback in bindings:
             if connect:
@@ -2888,7 +3014,65 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if key == self._chapter_source:
             self.progress_slider.set_chapters(chapters)
 
+    def _read_favorite_progress(self, favorite):
+        try:
+            return self.store.favorite_progress(favorite)
+        except sqlite3.Error:
+            logging.getLogger("echoplay.playback").exception("Could not read favorite progress")
+            return None
+
+    def _set_favorite_source(self, favorite, track):
+        self._playing_favorite = favorite
+        self._favorite_completed = False
+        progress = self._read_favorite_progress(favorite) if favorite else None
+        self._favorite_resume_ms = progress[1] if progress and progress[0] == track.page_number else 0
+        self._favorite_save_at = monotonic() + 15
+
+    def _save_favorite_position(self, *, finished=False):
+        favorite = self._playing_favorite
+        track = self.current_track
+        if (not favorite or not track or self.active_play_id != track.playback_id
+                or track.bvid != favorite.bvid or self._favorite_resume_ms or self._favorite_completed):
+            return
+        self._favorite_save_at = monotonic() + 15
+        count = max(favorite.page_count or 0, track.page_count or 0, len(self._playback_result_tracks or ()))
+        duration = self.media_player.duration()
+        if count <= 1 and duration < _LONG_VIDEO_MS:
+            return
+        page = track.page_number
+        position = self.media_player.position()
+        if finished:
+            self._favorite_completed = True
+            page = page + 1 if not favorite.is_standalone and page < count else favorite.page_number
+            position = 0
+        elif position <= 0 or (duration and position >= duration):
+            return
+        try:
+            self.store.save_favorite_progress(favorite, page, position)
+        except sqlite3.Error:
+            logging.getLogger("echoplay.playback").exception("Could not save favorite progress")
+
+    def _on_seekable_changed(self, seekable):
+        self.progress_slider.setEnabled(seekable)
+        if seekable:
+            self._restore_favorite_position()
+
+    def _restore_favorite_position(self):
+        position = self._favorite_resume_ms
+        # Qt can report seekable before its backend accepts a seek.
+        if (not position or not self.current_track or self.active_play_id != self.current_track.playback_id
+                or self.media_player.mediaStatus() == QMediaPlayer.MediaStatus.LoadingMedia
+                or not self.media_player.isSeekable()
+                or self.media_player.duration() <= 0):
+            return
+        self._favorite_resume_ms = 0
+        if 0 < position < self.media_player.duration():
+            self.media_player.setPosition(position)
+
     def stop_playback(self, update_status: bool = True):
+        self._save_favorite_position()
+        self._playing_favorite = None
+        self._favorite_resume_ms = 0
         if self._next_audio_prefetch is not None:
             self._next_audio_prefetch.cancel()
             self._next_audio_prefetch = None
@@ -2944,6 +3128,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
 
     def _on_position_changed(self, position: int):
+        if self._playing_favorite and monotonic() >= self._favorite_save_at:
+            self._save_favorite_position()
         if not self._seeking and self._pending_seek_position is None:
             playing = self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
             self.progress_slider.set_position(position, smooth=playing)
@@ -2960,6 +3146,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.progress_slider.set_duration(duration)
         self.duration_label.setText(self._format_time(duration))
         self.progress_slider.setEnabled(self.media_player.isSeekable())
+        self._restore_favorite_position()
 
     def _begin_seek(self):
         self._seeking = True
@@ -2969,6 +3156,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if not self.media_player.isSeekable():
             return
         position = self.progress_slider.value()
+        self._favorite_resume_ms = 0
         resume_playback = (
             self._resume_after_download
             if self._pending_seek_position is not None
@@ -3002,11 +3190,20 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                 and not self._seeking and self._pending_seek_position is None):
             self.progress_slider.set_position(self.media_player.position())
         if state == QMediaPlayer.PlaybackState.PlayingState:
-            if (self._record_current_play_in_history and self.current_track is not None
+            if (self.current_track is not None
                     and self.active_play_id == self.current_track.playback_id
                     and self._history_recorded_play_id != self.active_play_id):
                 try:
-                    self.store.record_playback(self.current_track)
+                    if self._record_current_play_in_history:
+                        self.store.record_playback(self.current_track)
+                    if self._playing_favorite:
+                        self.store.record_favorite_playback(self._playing_favorite)
+                    elif self._playback_uses_library_scope and isinstance(self._playback_library_scope, _FavoritesScope):
+                        self.store.record_favorite_playback(self.current_track)
+                    elif self._playback_uses_library_scope and not isinstance(self._playback_library_scope, str):
+                        self.store.record_playlist_playback(self._playback_library_scope, self.current_track)
+                    if self.discovery_row.isVisible():
+                        self._refresh_recommendations()
                     self._history_recorded_play_id = self.active_play_id
                 except sqlite3.Error:
                     logging.getLogger("echoplay.playback").exception("Could not save playback history")
@@ -3015,6 +3212,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self._set_playback_status(_PlaybackStatus.PLAYING)
             self.play_pause_button.setEnabled(True)
         elif state == QMediaPlayer.PlaybackState.PausedState:
+            self._save_favorite_position()
             self._set_play_pause_action("play")
             self._set_playback_status(_PlaybackStatus.PAUSED)
             self.play_pause_button.setEnabled(True)
@@ -3051,10 +3249,14 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         item_ids = set().union(*(self._result_rows_by_video.get(bvid, ()) for bvid in affected))
         for item_id in item_ids:
             indicator = self.search_result_play_indicators[item_id]
-            track = self.search_result_row_items[item_id].data(Qt.ItemDataRole.UserRole)
-            is_current = (
-                active_id == track.playlist_id or (not track.is_standalone and collection_bvid == track.bvid)
-            )
+            item = self.search_result_row_items[item_id]
+            track = item.data(Qt.ItemDataRole.UserRole)
+            if item.listWidget() is self.history_results:
+                is_current = active is not None and track.track_id == active.track_id
+            elif track.is_standalone:
+                is_current = active_id == track.playlist_id
+            else:
+                is_current = collection_bvid == track.bvid
             style = highlighted if is_current else transparent
             if indicator.styleSheet() != style:
                 indicator.setStyleSheet(style)
@@ -3065,7 +3267,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             for index in range(page_list.count()):
                 page_item = page_list.item(index)
                 page = page_item.data(Qt.ItemDataRole.UserRole)
-                icon = self.playing_page_icon if page and page.track_id == active_page else self.empty_page_icon
+                playing = is_current and page and page.track_id == active_page
+                icon = self.playing_page_icon if playing else self.empty_page_icon
                 if page_item.icon().cacheKey() != icon.cacheKey():
                     page_item.setIcon(icon)
 
@@ -3078,6 +3281,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if status == QMediaPlayer.MediaStatus.LoadingMedia:
             self._set_playback_status(_PlaybackStatus.DECODING)
         if status == QMediaPlayer.MediaStatus.LoadedMedia:
+            self._restore_favorite_position()
             if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
                 self._set_playback_status(_PlaybackStatus.PLAYING)
             else:
@@ -3085,6 +3289,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         elif status == QMediaPlayer.MediaStatus.BufferingMedia:
             self._set_playback_status(_PlaybackStatus.BUFFERING)
         elif status == QMediaPlayer.MediaStatus.BufferedMedia:
+            self._restore_favorite_position()
             if self.media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
                 self._set_playback_status(_PlaybackStatus.PLAYING)
             elif self.media_player.playbackState() == QMediaPlayer.PlaybackState.PausedState:
@@ -3126,6 +3331,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             if self.audio_buffer is not None:
                 self.audio_buffer.player_released = True
                 self._try_dispose_audio_buffer(self.audio_buffer)
+            self._save_favorite_position(finished=True)
             self._next_playlist_track(1, automatic=True)
         elif (
             status == QMediaPlayer.MediaStatus.NoMedia
@@ -3272,6 +3478,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._next_playlist_track(1)
 
     def _playback_failed(self, message: str):
+        self._save_favorite_position()
+        self._playing_favorite = None
+        self._favorite_resume_ms = 0
         self._playback_start_timer.stop()
         self._pending_seek_position = None
         self._resume_after_download = False
@@ -3650,6 +3859,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self.music_charts.reset()
         self._can_return_to_chart = False
         self._reset_search()
+        self._refresh_recommendations()
         self.search_status.setText(self._initial_search_hint)
 
     def _search_from_chart(self, keyword):
@@ -4010,7 +4220,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             container_layout = QVBoxLayout(container)
             container_layout.setContentsMargins(0, 0, 0, 0)
             container_layout.setSpacing(0 if excel else 6)
-            row = SearchResultRow(container, show_excel_add_button=not favorites)
+            row = SearchResultRow(container, show_add_button=not favorites)
             row.setObjectName("searchResultRow")
             row_layout = QHBoxLayout(row)
             indicator = QFrame()
@@ -4333,12 +4543,19 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         else:
             self._play_search_page(item, item)
 
-    def _play_result_track(self, track: Track, item: QListWidgetItem):
-        pages = self.search_result_pages.get(id(item))
+    def _play_result_track(self, track: Track, item: QListWidgetItem | None, *, favorite=None):
+        pages = self.search_result_pages.get(id(item)) if item is not None else self._cached_video_pages(track.bvid)
         tracks = self._result_playlist(track, pages or [])
         track = next((part for part in tracks if part.page_number == track.page_number), tracks[0])
-        self._request_play_track(track, record_history=True, result_tracks=tracks)
+        if item is not None and item.listWidget() is self.favorite_results:
+            favorite = item.data(Qt.ItemDataRole.UserRole)
+        self._request_play_track(track, record_history=True, result_tracks=tracks, favorite=favorite)
         if pages is not None or track.is_standalone:
+            return
+        if item is None:
+            self._pending_result_playback_item = track
+            self._request_video_pages(track, lambda parts: self._complete_result_playback_pages(track, parts),
+                                      lambda _: self._complete_result_playback_pages(track, []))
             return
         self._pending_result_playback_item = item
         if id(item) not in self.search_result_pages_pending:
@@ -4351,7 +4568,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             return (track,)
         return tuple(sorted(pages, key=lambda part: part.page_number))
 
-    def _complete_result_playback_pages(self, item: QListWidgetItem, pages: list[Track]):
+    def _complete_result_playback_pages(self, item: QListWidgetItem | Track, pages: list[Track]):
         if self._pending_result_playback_item is not item:
             return
         self._pending_result_playback_item = None
@@ -4713,6 +4930,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if not pages:
             return
         bvid = pages[0].bvid
+        if self._playing_favorite and self._playing_favorite.bvid == bvid and not self._playing_favorite.is_standalone:
+            self._playing_favorite = replace(self._playing_favorite, page_count=len(pages))
         if self._cached_video_pages(bvid) is pages:
             return
         self._video_pages_cache[bvid] = pages

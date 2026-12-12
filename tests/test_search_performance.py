@@ -432,6 +432,14 @@ class SearchQueuePerformanceTests(unittest.TestCase):
             window._set_skin(skin)
             self.app.processEvents()
             cards = window.discovery_cards
+            heading = window.discovery_heading
+            self.assertTrue(heading.isVisible())
+            self.assertEqual(heading.text(), "榜单")
+            self.assertEqual(window.recommendation_heading.text(), "推荐")
+            self.assertEqual(window.recommendation_cards[0].text(), "全部歌曲")
+            self.assertGreater(window.recommendation_heading.y(), cards[0].geometry().bottom())
+            self.assertEqual(heading.font().pixelSize(), 14 if skin == "excel" else 20)
+            self.assertLess(heading.geometry().bottom(), cards[0].y())
             self.assertEqual([c.text() for c in cards], ["Bilibili", "QQ音乐", "网易云音乐"])
             self.assertTrue(all(c.isVisible() and c.height() > 0 for c in cards))
             with patch.object(window, "_start_worker") as start:
@@ -440,6 +448,8 @@ class SearchQueuePerformanceTests(unittest.TestCase):
                 self.assertIs(worker.function, api.fetch_music_chart)
                 self.assertFalse(window.search_input.isVisible())
                 self.assertFalse(window.discovery_row.isVisible())
+                self.assertFalse(heading.isVisible())
+                self.assertFalse(window.recommendation_heading.isVisible())
                 track = Track("BV1", "Video", "Author", "3:20", "", "")
                 worker.signals.succeeded.emit((28, [api.MusicChartEntry(1, "Song", 123, track)]))
                 self.assertEqual(window.results.count(), 1)

@@ -742,7 +742,7 @@ class ThemeMixin:
                 background-color: {colors["border"]};
                 border: none;
             }}
-            QLabel#settingsSectionTitle {{
+            QLabel#settingsSectionTitle, QLabel#discoveryHeading {{
                 color: {colors["foreground"]};
                 font-size: 20px;
                 font-weight: 600;
@@ -1191,6 +1191,11 @@ class ThemeMixin:
         """
         self.setStyleSheet(stylesheet)
         if not excel:
+            speed = self.playback_speed_button
+            speed.ensurePolished()
+            metrics = speed.fontMetrics()
+            widest = max(metrics.horizontalAdvance(action.text()) for action in self.playback_rate_actions.values())
+            speed.setFixedWidth(max(speed.height(), widest + 12))
             self.chart_back.setFixedWidth(self.discovery_title.sizeHint().width())
             self.settings_cache_clear.setMinimumWidth(self.settings_export_button.sizeHint().width())
         self.progress_slider.setStyleSheet(f"""
