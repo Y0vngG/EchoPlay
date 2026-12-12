@@ -110,8 +110,17 @@ class ThemeMixin:
         self.history_status.setMinimumHeight(ExcelSheetStack.cell_height if excel else 0)
         self.history_status.setMaximumHeight(ExcelSheetStack.cell_height if excel else 16777215)
         self._set_excel_search_page(excel)
+        self.chart_back.setIcon(_make_control_icon("back", QColor(colors["foreground"])))
+        self.chart_back.setFixedHeight(ExcelSheetStack.cell_height if excel else 32)
+        if excel:
+            self.chart_back.setMinimumWidth(0)
+            self.chart_back.setMaximumWidth(16777215)
+        self.music_charts.apply_skin(excel)
         self.search_status.setVisible(
-            not excel or not self.results.count() or self._search_manual_retry_page is not None
+            self._active_chart != "music" and (
+                not excel or not self.results.count() or self._active_chart == "bilibili"
+                or self._search_manual_retry_page is not None
+            )
         )
         self._set_excel_library_page(excel)
         if excel:
@@ -242,6 +251,50 @@ class ThemeMixin:
                 font-size: 19px;
                 font-weight: 700;
             }}
+            QLabel#chartTitle {{
+                font-size: 18px;
+                font-weight: 600;
+            }}
+            QListWidget#chartBoards, QTableView#chartSongs {{
+                background: {colors["panel"]};
+                color: {colors["foreground"]};
+                padding: 0;
+                border: none;
+                gridline-color: {colors["border"]};
+                outline: none;
+            }}
+            QListWidget#chartBoards::item {{
+                padding: 0 8px;
+                height: {"28px" if excel else "36px"};
+                border-radius: {"0" if excel else "6px"};
+            }}
+            QTableView#chartSongs::item {{
+                padding: 0 8px;
+                border: none;
+            }}
+            QListWidget#chartBoards::item:disabled, QTableView#chartSongs QHeaderView::section {{
+                background: {colors["panel"]};
+                color: {colors["muted"]};
+                padding: 0 8px;
+                height: 32px;
+                border: none;
+            }}
+            QListWidget#chartBoards::item:hover {{
+                background: {colors["hover"]};
+            }}
+            QListWidget#chartBoards::item:selected, QTableView#chartSongs::item:selected {{
+                background: {colors["badge"]};
+                font-weight: 600;
+                color: {colors["accent"]};
+            }}
+            QTableView#chartSongs::item:selected:first {{
+                border-top-left-radius: {"0" if excel else "6px"};
+                border-bottom-left-radius: {"0" if excel else "6px"};
+            }}
+            QTableView#chartSongs::item:selected:last {{
+                border-top-right-radius: {"0" if excel else "6px"};
+                border-bottom-right-radius: {"0" if excel else "6px"};
+            }}
             QFrame#appSidebar {{
                 background-color: {sidebar_surface};
                 border: none;
@@ -284,6 +337,13 @@ class ThemeMixin:
             QPushButton[pixelOutline="true"] {{ border-color: transparent; }}
             QPushButton:disabled {{ color: {colors["muted"]}; }}
             QPushButton#settingsManagementAction {{ text-align: center; }}
+            QPushButton#chartBackButton {{
+                padding: 0;
+                border-radius: {"0" if excel else "10px"};
+            }}
+            QPushButton#chartBackButton:hover, QPushButton#chartBackButton:pressed {{
+                background: {colors["hover"]};
+            }}
             QPushButton#videoUploaderLink {{
                 background: transparent;
                 color: {colors["muted"]};
@@ -1032,6 +1092,16 @@ class ThemeMixin:
             QListWidget::item {{
                 border-bottom: 1px solid {colors["border"]};
             }}
+            QListWidget#chartBoards::item, QListWidget#chartBoards::item:disabled {{
+                height: 27px;
+                border-bottom: 1px solid {colors["border"]};
+            }}
+            QTableView#chartSongs QHeaderView::section {{
+                height: 26px;
+                border-top: 1px solid {colors["border"]};
+                border-right: 1px solid {colors["border"]};
+                border-bottom: 1px solid {colors["border"]};
+            }}
             QWidget#excelLibraryView {{
                 background-color: transparent;
             }}
@@ -1121,6 +1191,7 @@ class ThemeMixin:
         """
         self.setStyleSheet(stylesheet)
         if not excel:
+            self.chart_back.setFixedWidth(self.discovery_title.sizeHint().width())
             self.settings_cache_clear.setMinimumWidth(self.settings_export_button.sizeHint().width())
         self.progress_slider.setStyleSheet(f"""
             QToolTip {{

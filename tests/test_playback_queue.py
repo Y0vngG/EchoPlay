@@ -69,10 +69,6 @@ class PlaybackQueueTests(unittest.TestCase):
         QTest.mouseDClick(tracks.viewport(), Qt.MouseButton.LeftButton, pos=position)
         self.app.processEvents()
 
-    def double_click_search_result(self, item):
-        self.window.search_nav_button.click()
-        self.double_click_result(item)
-
     def double_click_result(self, item):
         container = self.window.search_result_containers[id(item)]
         row = container.layout().itemAt(0).widget()
@@ -284,10 +280,11 @@ class PlaybackQueueTests(unittest.TestCase):
             for number, title in ((3, ""), (1, "第一首"), (2, "第二首"))
         ]
         self.window._set_skin("excel")
+        self.window.search_nav_button.click()
         self.window._append_search_results([result], 0)
         item = self.window.results.item(0)
         self.window._search_result_pages_prefetched(item, pages)
-        self.double_click_search_result(item)
+        self.double_click_result(item)
         self.open_queue()
         self.assertEqual(self.window.current_track.title, "P1")
         self.assertEqual(self.queued_titles(), ["P2", "P3", "P1"])
@@ -316,10 +313,11 @@ class PlaybackQueueTests(unittest.TestCase):
         result = Track("BVcollection", "Collection", "Artist", "9:00", "", "")
         pages = [replace(result, title=f"P{number}", page_number=number) for number in (1, 2, 3)]
         self.start_worker.reset_mock()
+        self.window.search_nav_button.click()
         self.window._append_search_results([result], 0)
         item = self.window.results.item(0)
         self.window.shuffle_button.click()
-        self.double_click_search_result(item)
+        self.double_click_result(item)
         self.open_queue()
         self.assertEqual(self.window.current_track, result)
         fetches = [call.args[0] for call in self.start_worker.call_args_list
@@ -346,9 +344,10 @@ class PlaybackQueueTests(unittest.TestCase):
     def test_discover_advances_after_pages_arrive_if_the_first_part_already_ended(self):
         result = Track("BVcollection", "Collection", "Artist", "0:05", "", "")
         pages = [replace(result, title=f"P{number}", page_number=number) for number in (1, 2)]
+        self.window.search_nav_button.click()
         self.window._append_search_results([result], 0)
         item = self.window.results.item(0)
-        self.double_click_search_result(item)
+        self.double_click_result(item)
         self.window.active_play_id = result.playback_id
         self.start_worker.reset_mock()
         self.finish_current_track()
@@ -361,11 +360,12 @@ class PlaybackQueueTests(unittest.TestCase):
     def test_discover_single_video_repeats_and_drops_metadata_for_older_requests(self):
         single = Track("BVsingle", "Single", "Artist", "3:00", "", "")
         older = replace(single, bvid="BVolder", title="Older collection")
+        self.window.search_nav_button.click()
         self.window._append_search_results([older, single], 0)
         first_item, second_item = (self.window.results.item(index) for index in range(2))
         self.window._search_result_pages_prefetched(second_item, [single])
-        self.double_click_search_result(first_item)
-        self.double_click_search_result(second_item)
+        self.double_click_result(first_item)
+        self.double_click_result(second_item)
         self.window._search_result_pages_prefetched(first_item, [older, replace(older, page_number=2)])
         self.open_queue()
         self.assertEqual(self.window.current_track, single)

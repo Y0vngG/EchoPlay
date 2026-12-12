@@ -6,13 +6,13 @@ import html
 import hashlib
 import threading
 from collections import OrderedDict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 import re
 import ssl
 import time
 
-from echoplay.models import Track
+from echoplay.models import Track, duration_text
 from echoplay.services.stream_quality import has_active_vip
 from echoplay.services.wbi import mixin_key, sign_query
 
@@ -72,6 +72,49 @@ def _get_json(url: str, headers: dict[str, str] | None = None) -> dict:
         code = payload.get("code")
         raise BilibiliError(payload.get("message") or f"B 站返回错误码 {code}", code=code)
     return payload.get("data") or {}
+
+
+@dataclass(frozen=True)
+class MusicChartEntry:
+    rank: int
+    song: str
+    heat: int
+    track: Track
+
+
+def fetch_music_chart() -> tuple[int, list[MusicChartEntry]]:
+    base = "https://api.bilibili.com/x/copyright-music-publicity/toplist"
+    headers = {**WEB_HEADERS, "Referer": "https://www.bilibili.com/v/popular/music",
+               "Origin": "https://www.bilibili.com"}
+    periods = _get_json(f"{base}/all_period?list_type=1", headers).get("list") or {}
+    now = time.time()
+    latest = max(
+        (item for year in periods.values() for item in year
+         if item.get("ID") and 0 < int(item.get("publish_time") or 0) <= now),
+        key=lambda item: int(item["publish_time"]), default=None,
+    )
+    if latest is None:
+        raise BilibiliError("未找到已发布的音乐榜")
+    data = _get_json(f"{base}/music_list?list_id={int(latest['ID'])}", headers)
+    entries = []
+    for item in data.get("list") or []:
+        bvid = item.get("creation_bvid")
+        if not bvid:
+            continue
+        song = item.get("music_title") or item["creation_title"]
+        title = item.get("creation_title") or song
+        track = Track(
+            bvid=bvid, title=title, video_title=title, artist=item.get("singer"),
+            author=item.get("creation_nickname") or "", uploader_id=_uploader_id(item.get("creation_up")),
+            duration=duration_text(int(item.get("creation_duration") or 0)),
+            cover_url=(item.get("creation_cover") or item.get("mv_cover") or "").replace("http://", "https://", 1),
+            page_url=f"https://www.bilibili.com/video/{bvid}",
+        )
+        entries.append(MusicChartEntry(int(item["rank"]), song, int(item.get("heat") or 0), track))
+    if not entries:
+        raise BilibiliError("暂无可播放的榜单视频")
+    # Bilibili spells the period number "priod" in all_period.
+    return int(latest["priod"]), sorted(entries, key=lambda entry: entry.rank)
 
 
 def fetch_account_profile(cookies: dict[str, str]) -> tuple[str, str, bool]:
@@ -211,13 +254,7 @@ def _fetch_video_by_id(video_id: str) -> Track:
     if cover_url.startswith("//"):
         cover_url = f"https:{cover_url}"
     duration_seconds = int(data.get("duration") or 0)
-    hours, remainder = divmod(duration_seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    duration = (
-        f"{hours}:{minutes:02d}:{seconds:02d}"
-        if hours
-        else f"{minutes}:{seconds:02d}"
-    )
+    duration = duration_text(duration_seconds)
     owner = data.get("owner") or {}
     pages = data.get("pages")
     return Track(
@@ -257,13 +294,7 @@ def fetch_video_pages(track: Track) -> list[Track]:
         if part_title and part_title != video_title:
             title = f"{title} {part_title}"
         duration_seconds = int(page_data.get("duration") or 0)
-        hours, remainder = divmod(duration_seconds, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        duration = (
-            f"{hours}:{minutes:02d}:{seconds:02d}"
-            if hours
-            else f"{minutes}:{seconds:02d}"
-        )
+        duration = duration_text(duration_seconds)
         page_tracks.append(
             Track(
                 bvid=track.bvid,

@@ -27,6 +27,7 @@ from PySide6.QtGui import (
     QRegion,
 )
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
     QAbstractSlider,
     QComboBox,
@@ -128,6 +129,80 @@ class ButtonPointerState(QObject):
                 button.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, inside)
                 button.update()
         return False
+
+
+class DiscoveryCard(QAbstractButton):
+    def __init__(self, name, color, *, action=None):
+        super().__init__()
+        self.setText(name)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.tint = QColor(color)
+        if not action:
+            self.setEnabled(False)
+            return
+        self.setAccessibleName(f"{name}，{action}")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+
+    def highlighted(self):
+        return self.isEnabled() and (self.property("pointerHover") or self.hasFocus())
+
+    def paintEvent(self, event):
+        window = self.window()
+        colors = window._theme_colors()
+        excel = window.skin == "excel"
+        dark = window.theme == "dark"
+        ink = self.tint.lighter(145) if dark else self.tint
+        hover = self.highlighted()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if excel:
+            # ExcelControlBorders owns the shared edges, including hover.
+            p.fillRect(self.rect(), colors["hover_color"] if hover or self.isDown() else QColor(colors["panel"]))
+        else:
+            fill = QColor(ink)
+            fill.setAlpha((46 if self.isDown() else 32 if hover else 16) + (9 if dark else 0))
+            if hover:
+                _draw_rounded_outline(p, self, 10, QColor(colors["accent"]), fill)
+            else:
+                p.setBrush(fill)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawRoundedRect(self.rect(), 10, 10)
+
+        compact = self.width() < 165
+        x = 10 if compact else 18
+        if self.width() >= 135:
+            p.save()
+            p.translate(x, self.height() / 2 - 16)
+            p.setPen(QPen(ink, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if self.text() == "Bilibili":
+                p.drawRoundedRect(QRectF(1, 7, 30, 22), 5, 5)
+                p.drawLine(9, 2, 14, 7)
+                p.drawLine(23, 2, 18, 7)
+                for eye in (10, 22):
+                    p.drawLine(eye, 15, eye, 20)
+            elif self.text() == "QQ音乐":
+                p.drawLine(11, 24, 11, 8)
+                p.drawLine(11, 8, 28, 4)
+                p.drawLine(28, 4, 28, 20)
+                p.setBrush(ink)
+                for offset in (0, 17):
+                    p.drawEllipse(QRectF(2 + offset, 21 if not offset else 17, 9, 7))
+            else:
+                for r in (14, 4):
+                    p.drawEllipse(QPoint(16, 16), r, r)
+                p.drawArc(7, 7, 18, 18, 95 * 16, 70 * 16)
+                p.drawArc(7, 7, 18, 18, 275 * 16, 70 * 16)
+            p.restore()
+            x += 42 if compact else 48
+        font = self.font()
+        font.setPixelSize(14 if excel or compact else 17)
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QColor(colors["foreground"]))
+        p.drawText(x, 0, self.width() - x, self.height(), Qt.AlignmentFlag.AlignVCenter, self.text())
 
 
 class AddToLibraryButton(QPushButton):
@@ -432,7 +507,7 @@ def _button_outline_style(button, window):
             return 9, accent
         return (9, border) if hovered else None
     if excel:
-        if name in ("playlistAddButton", "searchButton", "playbackControlButton"):
+        if name in ("playlistAddButton", "searchButton", "playbackControlButton", "chartBackButton"):
             return None
         parent = button.parentWidget()
         while parent is not None and not parent.isWindow():
@@ -1267,17 +1342,20 @@ class ExcelSidebar(QFrame):
 class ExcelControlBorders(QWidget):
     """Draw adjacent controls on the worksheet's shared cell edges."""
 
-    def __init__(self, parent, cells, page_grids, playlist, create_playlist, settings_scroll, selection_groups):
+    def __init__(self, parent, cells, page_grids, playlist, create_playlist, settings_scroll, selection_groups,
+                 discovery_cards):
         super().__init__(parent)
         self.cells = cells
         self.page_grids = page_grids
+        self.grid_containers = {grid.parentWidget() for grid in page_grids}
+        self.discovery_cards = discovery_cards
         self.playlist = playlist
         self.create_playlist = create_playlist
         self.settings_viewport = settings_scroll.viewport()
         self.selection_groups = selection_groups
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setGeometry(parent.rect())
-        for widget in (parent, *cells, playlist, playlist.viewport(), create_playlist,
+        for widget in (parent, *cells, *discovery_cards, playlist, playlist.viewport(), create_playlist,
                        self.settings_viewport, settings_scroll.widget()):
             widget.installEventFilter(self)
         playlist.verticalScrollBar().valueChanged.connect(lambda *_: self.update())
@@ -1294,6 +1372,9 @@ class ExcelControlBorders(QWidget):
             self.update()
 
     def eventFilter(self, watched, event):
+        if isinstance(watched, DiscoveryCard) and event.type() in (
+                QEvent.Type.DynamicPropertyChange, QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            self.update()
         if event.type() in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show, QEvent.Type.Hide):
             if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
                 self.setGeometry(watched.rect())
@@ -1341,7 +1422,8 @@ class ExcelControlBorders(QWidget):
             origin = grid.parentWidget().mapTo(self.parentWidget(), QPoint())
             for index in range(grid.count()):
                 item = grid.itemAt(index)
-                if item.isEmpty() or item.widget() is grid.scroll_area:
+                # Nested grids paint their own cell edges.
+                if item.isEmpty() or item.widget() is grid.scroll_area or item.widget() in self.grid_containers:
                     continue
                 rect = item.geometry().translated(origin)
                 grid_pen.horizontal(rect.bottom() + 1, rect.left(), rect.right() + 1)
@@ -1367,6 +1449,9 @@ class ExcelControlBorders(QWidget):
             painter.restore()
 
         accent = QColor(self.property("selectionBorderColor"))
+        for card in self.discovery_cards:
+            if card.isVisible() and card.highlighted():
+                self._draw_border(painter, self._cell_rect(card), accent)
         if self.create_playlist.isVisible():
             self._draw_selection(painter, self._cell_rect(self.create_playlist), accent)
         if self.settings_viewport.isVisible():
@@ -2326,6 +2411,12 @@ class ExcelSearchListWidget(SmoothScrollListWidget):
     """Paint worksheet cells around result rows."""
 
     scrolled_beyond_bottom = Signal()
+
+    viewport_changed = Signal()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.viewport_changed.emit()
 
     def wheelEvent(self, event):
         delta = event.pixelDelta().y() or event.angleDelta().y()

@@ -268,6 +268,12 @@ def _make_control_icon(name: str, color: QColor) -> QIcon:
     if name == "search":
         painter.drawEllipse(4, 4, 12, 12)
         painter.drawLine(14, 14, 20, 20)
+    elif name == "back":
+        path.moveTo(11, 5)
+        path.lineTo(4, 12)
+        path.lineTo(11, 19)
+        painter.drawPath(path)
+        painter.drawLine(4, 12, 20, 12)
     elif name == "bookmark":
         path.moveTo(6, 5)
         path.quadTo(6, 3, 8, 3)

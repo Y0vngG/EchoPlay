@@ -177,15 +177,17 @@ class ExcelSearchCellTests(unittest.TestCase):
                             if sheet is window.settings_excel_cells:
                                 edges = sheet.column_edges
                             else:
-                                cells = [layout.cellRect(0, column) for column in range(12)]
+                                title_row = 1 if sheet is window.excel_search_view else 0
+                                cells = [layout.cellRect(title_row, column) for column in range(12)]
                                 edges = tuple(cell.left() for cell in cells) + (cells[-1].right() + 1,)
                                 for column in range(2, 12):
-                                    self.assertEqual(layout.itemAtPosition(0, column).widget().geometry(),
+                                    self.assertEqual(layout.itemAtPosition(title_row, column).widget().geometry(),
                                                      cells[column])
                                 self.assertEqual(layout.scroll_area.viewport().width(), edges[-1])
                             if sheet is window.excel_search_view:
-                                self.assertEqual(window.search_button.geometry(), layout.cellRect(1, 8))
-                                search_cells = layout.cellRect(1, 0).united(layout.cellRect(1, 7))
+                                self.assertEqual(layout.cellRect(0, 0).height(), 0)
+                                self.assertEqual(window.search_button.geometry(), layout.cellRect(2, 8))
+                                search_cells = layout.cellRect(2, 0).united(layout.cellRect(2, 7))
                                 self.assertEqual(window.search_input.geometry(), search_cells)
                             sidebar_width = window.sidebar.width()
                             boundary = gutter + window.sidebar.property("firstColumnWidth")
@@ -550,6 +552,38 @@ class ExcelSearchCellTests(unittest.TestCase):
                         edge = panel.mapTo(window, QPoint(cell.right(), cell.center().y()))
                         self.assertEqual(sample(edge, vertical_edge=True), colors["border"])
                         self.assertEqual(sample(edge - QPoint(1, 0)), colors["panel"])
+            finally:
+                window.close()
+
+    def test_discovery_cards_share_single_pixel_worksheet_edges(self):
+        with tempfile.TemporaryDirectory() as directory, patch("echoplay.ui.main_window.load_session", return_value={}):
+            window = MainWindow(LibraryStore(Path(directory) / "library.db"))
+            try:
+                window._set_skin("excel")
+                window.search_nav_button.click()
+                window.show()
+                for width in (977, 1120):
+                    window.resize(width, 770)
+                    self.settle()
+                    colors = window._theme_colors()
+                    for index, card in enumerate(window.discovery_cards):
+                        card.setProperty("pointerHover", True)
+                        image = window.grab().toImage()
+                        scale = image.devicePixelRatio()
+                        origin = card.mapTo(window, QPoint())
+                        left, right = origin.x(), origin.x() + card.width()
+                        top, bottom = origin.y(), origin.y() + card.height()
+                        edges = window.excel_search_layout.column_edges
+                        self.assertEqual(card.x(), edges[index * 4])
+                        self.assertEqual(card.x() + card.width(), edges[index * 4 + 4])
+                        for x, y, dx, dy in ((left, top + 8, 1, 0), (right, top + 8, 1, 0),
+                                             (left + 8, top, 0, 1), (left + 8, bottom, 0, 1)):
+                            samples = [image.pixelColor(round(x * scale) + i * dx,
+                                                        round(y * scale) + i * dy).name()
+                                       for i in range(-3, 3)]
+                            self.assertEqual(samples.count(colors["accent"]), 1, samples)
+                            self.assertNotIn(colors["border"], samples)
+                        card.setProperty("pointerHover", False)
             finally:
                 window.close()
 

@@ -2,7 +2,7 @@ import json
 from dataclasses import asdict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 import sqlite3
 
 from echoplay.models import CreatorSubscription, Track
@@ -582,13 +582,19 @@ class LibraryStore:
         with self._connect() as connection:
             return set(connection.execute("SELECT bvid, page_number FROM library"))
 
-    def saved_playlist_ids(self, bvid: str | None = None) -> set[tuple[str, int, bool]]:
+    def saved_playlist_ids(self, bvid: str | Iterable[str] | None = None) -> set[tuple[str, int, bool]]:
+        query = "SELECT bvid, page_number, is_standalone FROM library"
         with self._connect() as connection:
             if bvid is None:
-                return set(connection.execute("SELECT bvid, page_number, is_standalone FROM library"))
-            return set(connection.execute(
-                "SELECT bvid, page_number, is_standalone FROM library WHERE bvid = ?", (bvid,)
-            ))
+                return set(connection.execute(query))
+            ids = [bvid] if isinstance(bvid, str) else list(dict.fromkeys(bvid))
+            result = set()
+            # Stay within SQLite's parameter limit even for large favorites lists.
+            for start in range(0, len(ids), 900):
+                batch = ids[start:start + 900]
+                placeholders = ",".join("?" for _ in batch)
+                result.update(connection.execute(f"{query} WHERE bvid IN ({placeholders})", batch))
+            return result
 
     def contains(self, track: Track) -> bool:
         with self._connect() as connection:

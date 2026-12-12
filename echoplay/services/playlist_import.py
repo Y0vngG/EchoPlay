@@ -1,6 +1,8 @@
 """Read playlist sources and prepare local or Bilibili tracks for import."""
 
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+from html import unescape
 from hashlib import sha256
 from http.client import IncompleteRead
 import json
@@ -16,7 +18,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from mutagen import File as read_audio
 from mutagen import MutagenError
 
-from echoplay.models import LOCAL_TRACK_PREFIX, Track
+from echoplay.models import LOCAL_TRACK_PREFIX, Track, duration_text
 from echoplay.services.bilibili import (
     BilibiliError, HOME_URL, NAV_URL, SEARCH_PAUSE_MESSAGES, WEB_HEADERS, fetch_video_from_url,
     fetch_video_pages, normalize_video_id, search_keyword_candidates, search_videos,
@@ -35,7 +37,7 @@ _ONLINE_HOSTS = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ImportSong:
     title: str
     artist: str = ""
@@ -102,12 +104,6 @@ def _seconds(value):
     return total
 
 
-def _duration_text(duration):
-    hours, remainder = divmod(duration, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
-
-
 def _identity(text):
     return "".join(char for char in unicodedata.normalize("NFKC", text).casefold() if char.isalnum())
 
@@ -171,7 +167,7 @@ def _local_playlist(files, cancelled):
         title = song.title or path.stem
         track = Track(
             bvid=track_id, title=title, author="", artist=song.artist,
-            duration=_duration_text(song.duration) if song.duration > 0 else "",
+            duration=duration_text(song.duration) if song.duration > 0 else "",
             cover_url="", page_url=path.as_uri(), video_title=title, page_count=1,
         )
         label = f"{title} · {song.artist}" if song.artist else title
@@ -220,7 +216,7 @@ def _favorite_track(item):
     published_at = item.get("pubtime")
     return title, Track(
         bvid=bvid, title=title, author=str(owner.get("name") or ""),
-        duration=_duration_text(duration if type(duration) is int and duration > 0 else 0),
+        duration=duration_text(duration if type(duration) is int and duration > 0 else 0),
         cover_url=cover, page_url=f"https://www.bilibili.com/video/{bvid}", video_title=title,
         page_count=page_count if type(page_count) is int and page_count > 0 else None,
         uploader_id=uploader_id if type(uploader_id) is int and uploader_id > 0 else None,
@@ -415,27 +411,156 @@ def _online_identity(text, cancelled):
     raise ValueError("未识别到在线歌单，请复制网易云音乐或 QQ 音乐的完整歌单链接。")
 
 
-def _netease_songs(playlist_id, cancelled):
+@dataclass(frozen=True)
+class MusicChart:
+    id: int
+    name: str
+    frequency: str
+    updated_ms: int
+    plays: int
+    description: str
+    group: str
+    total: int = 0
+    period: str = ""
+
+
+def fetch_netease_charts():
+    response = _read_json("https://music.163.com/api/toplist", {}, "https://music.163.com/")
+    charts = [
+        MusicChart(int(item["id"]), item["name"], item.get("updateFrequency") or "",
+                   int(item.get("updateTime") or 0), int(item.get("playCount") or 0),
+                   item.get("description") or "", "云音乐特色榜" if i < 5 else "全球媒体榜")
+        for i, item in enumerate(response.get("list") or []) if item.get("id") and item.get("name")
+    ]
+    if response.get("code") != 200 or not charts:
+        raise ValueError("无法读取网易云音乐排行榜。")
+    return charts
+
+
+QQ_RISING_CHART_ID = 62
+
+
+def fetch_qq_chart(chart_id=QQ_RISING_CHART_ID, cancelled=None):
+    if cancelled is not None:
+        _check_cancelled(cancelled)
+    url = f"https://y.qq.com/n/ryqq_v2/toplist/{int(chart_id)}"
+    request = Request(url, headers={"User-Agent": WEB_HEADERS["User-Agent"]})
+    with build_opener(_NoRedirect()).open(request, timeout=15) as response:
+        page = response.read().decode("utf-8")
+    charts, songs = _parse_qq_chart(page, chart_id)
+    chart = next(item for item in charts if item.id == chart_id)
+    _complete_qq_chart(chart, songs, cancelled)
+    return charts, songs
+
+
+def _complete_qq_chart(chart, songs, cancelled):
+    # The public HTML contains only the leading rows. Keep those if detail loading fails.
+    while chart.period and len(songs) < chart.total:
+        if cancelled is not None:
+            _check_cancelled(cancelled)
+        offset = len(songs)
+        params = {"topid": chart.id, "period": chart.period, "offset": offset,
+                  "num": min(300, chart.total - offset)}
+        request = {
+            "detail": {"module": "musicToplist.ToplistInfoServer", "method": "GetDetail", "param": params},
+            "comm": {"ct": 24, "cv": 0},
+        }
+        try:
+            response = _read_json("https://u.y.qq.com/cgi-bin/musicu.fcg",
+                                  {"format": "json", "data": json.dumps(request, separators=(",", ":"))},
+                                  "https://y.qq.com/")
+            detail = response["detail"]["data"]
+            board = detail["data"]
+            ranks = board["song"]
+            if (not ranks or len(ranks) > params["num"] or int(board["topId"]) != chart.id
+                    or board["period"] != chart.period
+                    or any(int(row["rank"]) != i for i, row in enumerate(ranks, offset + 1))):
+                return
+            songs.extend(_qq_ranked_songs(ranks, detail.get("songInfoList")))
+        except (OSError, IncompleteRead, ValueError, TypeError, KeyError):
+            return
+
+
+def _parse_qq_chart(page, chart_id):
+    # Read the server-rendered data only. QQ uses JS undefined for missing highlights.
+    state = re.search(r"window\.__INITIAL_DATA__\s*=\s*", page)
+    if not state:
+        raise ValueError("未找到 QQ 音乐排行榜数据。")
+    source = page[state.end():].split("</script>", 1)[0]
+    data, _ = json.JSONDecoder().raw_decode(re.sub(r':\s*undefined(?=\s*[,}])', ':null', source))
+    if int(data["currentToplistId"]) != chart_id:
+        raise ValueError("QQ 音乐返回的榜单与选择不符。")
+    charts = []
+    for group in data["topNavData"]:
+        for item in group["toplist"]:
+            key = int(item["topId"])
+            if key == chart_id:
+                item = data["data"]
+            try:
+                date = datetime.strptime(item["updateTime"], "%Y-%m-%d")
+                updated = int(date.replace(tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+            except (KeyError, TypeError, ValueError):
+                updated = 0
+            charts.append(MusicChart(
+                key, unescape(item["title"]), item.get("updateTips") or "", updated,
+                int(item.get("listenNum") or 0), unescape(re.sub("<[^>]+>", "\n", item.get("intro") or "")),
+                group["groupName"], int(item.get("totalNum") or 0), item.get("period") or "",
+            ))
+    songs = _qq_ranked_songs(data["rankList"], data.get("songInfoList"))
+    if not songs or not any(chart.id == chart_id for chart in charts):
+        raise ValueError("QQ 音乐排行榜暂无数据。")
+    return charts, songs
+
+
+def _qq_ranked_songs(ranks, song_info):
+    # The MV chart has rank entries but no songInfoList.
+    details = {song["id"]: song for song in song_info or []}
+    songs = []
+    for rank in ranks:
+        song = details.get(rank.get("songId"), {})
+        artist = " / ".join(s["name"] for s in song.get("singer") or [] if s.get("name"))
+        songs.append(ImportSong(unescape(song.get("title") or rank["title"]),
+                                unescape(artist or rank.get("singerName") or ""), int(song.get("interval") or 0)))
+    return songs
+
+
+def fetch_netease_chart_songs(chart_id, cancelled):
+    _check_cancelled(cancelled)
+    _, songs = _netease_songs(chart_id, cancelled, chart=True)
+    if not any(songs):
+        raise ValueError("暂时无法读取该榜单曲目。")
+    return songs
+
+
+def _netease_songs(playlist_id, cancelled, *, chart=False):
     base = "https://music.163.com"
     ref = f"{base}/"
-    response = _read_json(f"{base}/api/v6/playlist/detail", {"id": playlist_id}, ref)
+    params = {"id": playlist_id}
+    if chart:
+        params["n"] = 1000
+    response = _read_json(f"{base}/api/v6/playlist/detail", params, ref)
     playlist = response.get("playlist")
     if response.get("code") != 200 or not playlist:
         raise ValueError("无法读取网易云歌单，请确认歌单已公开。")
-    ids = list(dict.fromkeys(item["id"] for item in playlist.get("trackIds", []) if item.get("id")))
+    tracks = playlist.get("tracks") or []
+    ids = list(dict.fromkeys(item["id"] for item in playlist.get("trackIds") or tracks if item.get("id")))
     if len(ids) > _MAX_SONGS:
         raise ValueError("一次最多导入 5000 首歌曲。")
-    songs = {}
-    for offset in range(0, len(ids), 100):
+    def parse_song(song):
+        artist = " / ".join(item["name"] for item in song.get("ar", []) if item.get("name"))
+        return ImportSong(song["name"], artist, (song.get("dt") or 0) // 1000)
+
+    songs = {item["id"]: parse_song(item) for item in tracks if item.get("id") and item.get("name")} if chart else {}
+    missing = [key for key in ids if key not in songs]
+    for offset in range(0, len(missing), 100):
         _check_cancelled(cancelled)
-        refs = json.dumps([{"id": item} for item in ids[offset:offset + 100]], separators=(",", ":"))
+        refs = json.dumps([{"id": item} for item in missing[offset:offset + 100]], separators=(",", ":"))
         details = _read_json(f"{base}/api/v3/song/detail", {"c": refs}, ref)
         if details.get("code") != 200:
             raise ValueError("网易云歌单曲目读取失败，请稍后重试。")
         for song in details.get("songs", []):
             if song.get("name"):
-                artist = " / ".join(item["name"] for item in song.get("ar", []) if item.get("name"))
-                songs[song.get("id")] = ImportSong(song["name"], artist, (song.get("dt") or 0) // 1000)
+                songs[song.get("id")] = parse_song(song)
     return playlist.get("name") or "网易云音乐歌单", [songs.get(item) for item in ids]
 
 

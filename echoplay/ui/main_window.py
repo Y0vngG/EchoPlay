@@ -27,6 +27,7 @@ from PySide6.QtCore import (
     QPoint,
     QRect,
     QSettings,
+    QSignalBlocker,
     QSize,
     Qt,
     QThreadPool,
@@ -87,6 +88,7 @@ from echoplay.services.bilibili import (
     fetch_cover,
     fetch_creator_profile,
     fetch_creator_videos,
+    fetch_music_chart,
     cached_cover,
     fetch_search_suggestions,
     fetch_video_from_url,
@@ -112,12 +114,14 @@ from echoplay.ui.icons import _set_taskbar_large_icon, _asset_path, _make_brand_
 from echoplay.ui.library_add_dialog import LibraryAddDialog, choose_playlist_destination
 from echoplay.services.playlist_import_job import finish_import_job
 from echoplay.ui.playlist_create_dialog import PlaylistCreateDialog
+from echoplay.ui.music_charts import MusicCharts
 from echoplay.ui.library_helpers import item_for_widget
 from echoplay.ui.playback_queue_popup import PlaybackQueuePopup
 from echoplay.ui.playback_slider import PlaybackProgressSlider
 from echoplay.ui.settings import SettingsMixin
 from echoplay.ui.theme import ThemeMixin
 from echoplay.ui.widgets import (
+    DiscoveryCard,
     ExcelCellPanel,
     ExcelDetailListWidget,
     LibraryCollectionList,
@@ -255,10 +259,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.metadata_pool = QThreadPool(self)
         self.metadata_pool.setMaxThreadCount(2)
         self._result_epoch = 0
-        self._cover_requests = set()
-        self._history_cover_requests = set()
-        self._history_result_epoch = 0
-        self._favorite_result_epoch = 0
         self._displayed_history: tuple[Track, ...] = ()
         self._library_cover_pending: set[str] = set()
         self._library_cover_retry_after: dict[str, float] = {}
@@ -271,12 +271,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._chapter_cache: OrderedDict[tuple[str, int], tuple[VideoChapter, ...]] = OrderedDict()
         self._next_audio_prefetch = None
         self._preloaded_audio = None
-        self.cover_labels: dict[str, list[QLabel]] = {}
-        self.history_cover_labels: dict[str, list[QLabel]] = {}
-        self.favorite_cover_labels: dict[str, list[QLabel]] = {}
-        self._favorite_cover_requests: set[str] = set()
-        self.creator_cover_labels: dict[str, list[QLabel]] = {}
-        self._creator_cover_requests: set[str] = set()
         self._creator_generation = 0
         self._creator_id: int | None = None
         self._creator_avatar_url = ""
@@ -377,6 +371,8 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._remaining_search_keywords: list[str] = []
         self._search_attempt_error: str | None = None
         self.search_generation = 0
+        self._active_chart = None
+        self._can_return_to_chart = False
         self.next_search_page = 1
         self._search_request_generation: int | None = None
         self._search_manual_retry_page: int | None = None
@@ -590,10 +586,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self.library_filter, self.artist_search_input,
         )
         self.excel_control_borders = ExcelControlBorders(
-            root, outline_cells, (self.excel_search_layout, self.excel_history_layout,
+            root, outline_cells, (self.excel_search_layout, self.discovery_grid, self.excel_history_layout,
                                   self.library_excel_layout, self.subscriptions_grid),
             self.library_playlist_list, self.add_playlist_button,
             self.settings_excel_scroll, (self.taskbar_icon_group, self.skin_option_group),
+            self.discovery_cards,
         )
         self._setup_shortcuts()
         self._apply_theme()
@@ -676,6 +673,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
     def _open_sidebar_page(self, index: int):
         page = self.page_stack.widget(index)
+        if page is self.search_tab:
+            if self.search_input.text():
+                self.search_input.clear()
+            else:
+                self._show_discovery_home()
         if page is self.history_tab:
             self.show_playback_history()
         elif page is self.subscriptions_tab:
@@ -980,7 +982,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self.excel_playback_info.setFixedWidth(sidebar_width)
             self.excel_sheet_content_layout.activate()
         edges = tuple(edge - sidebar_width for edge in worksheet_edges[2:])
-        for grid in (self.excel_search_layout, self.excel_history_layout,
+        for grid in (self.excel_search_layout, self.discovery_grid, self.excel_history_layout,
                      self.library_excel_layout, self.subscriptions_grid):
             grid.set_column_edges(edges)
         self.creator_grid.set_column_edges(edges)
@@ -1039,10 +1041,18 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         layout = QVBoxLayout(default_view)
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(8)
-        title = QLabel("发现")
-        title.setObjectName("pageTitle")
+        self.chart_back = OutlinedPushButton()
+        self.chart_back.setObjectName("chartBackButton")
+        self.chart_back.setAccessibleName("返回音乐榜单")
+        self.chart_back.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chart_back.setIconSize(QSize(20, 20))
+        self.chart_back.clicked.connect(self._return_to_chart)
+        self.chart_back.hide()
+        layout.addWidget(self.chart_back, 0, Qt.AlignmentFlag.AlignLeft)
+        self.discovery_title = QLabel("发现")
+        self.discovery_title.setObjectName("pageTitle")
         heading = QHBoxLayout()
-        heading.addWidget(title, 0, Qt.AlignmentFlag.AlignBottom)
+        heading.addWidget(self.discovery_title, 0, Qt.AlignmentFlag.AlignBottom)
         heading.addStretch(1)
         layout.addLayout(heading)
 
@@ -1075,7 +1085,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._suggestion_composing = False
         self._suggestion_cache = OrderedDict()
         self.search_history_popup.dismissedByKeyboard.connect(self._dismiss_search_suggestions)
-        self.search_input.textChanged.connect(self._schedule_search_suggestions)
+        self.search_input.textChanged.connect(self._on_search_text_changed)
         self.search_input.compositionChanged.connect(self._search_composition_changed)
         self.search_input.installEventFilter(self)
         self.search_history_model.setStringList(self.store.list_search_history())
@@ -1090,13 +1100,31 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.search_controls_layout.addWidget(self.search_button)
         layout.addWidget(self.search_controls)
 
-        self.search_status = QLabel("输入关键词开始查找。建议登录 B 站账号。")
+        self._initial_search_hint = "输入关键词开始查找。建议登录 B 站账号。"
+        self.search_status = QLabel(self._initial_search_hint)
         self.search_status.setObjectName("excelSearchStatusCell")
         self.search_status.setTextInteractionFlags(
             Qt.TextInteractionFlag.LinksAccessibleByMouse | Qt.TextInteractionFlag.LinksAccessibleByKeyboard
         )
         self.search_status.linkActivated.connect(self._activate_search_status_link)
         layout.addWidget(self.search_status)
+        self.discovery_cards = (
+            DiscoveryCard("Bilibili", "#0988c2", action="全站音乐榜"),
+            DiscoveryCard("QQ音乐", "#079764", action="排行榜"),
+            DiscoveryCard("网易云音乐", "#df3845", action="排行榜"),
+        )
+        self.discovery_row = QWidget()
+        self.discovery_grid = ExcelPageGrid(self.discovery_row, None)
+        self.discovery_grid.setSpacing(12)
+        for column in range(12):
+            self.discovery_grid.setColumnStretch(column, 1)
+        for index, card in enumerate(self.discovery_cards):
+            self.discovery_grid.addWidget(card, 0, 4 * index, 1, 4)
+        self.discovery_row.setFixedHeight(88)
+        self.discovery_cards[0].clicked.connect(self._open_music_chart)
+        for card in self.discovery_cards[1:]:
+            card.clicked.connect(lambda checked=False, platform=card.text(): self._open_platform_charts(platform))
+        layout.addWidget(self.discovery_row)
 
         self.results = self._make_result_list()
         self.results.verticalScrollBar().valueChanged.connect(
@@ -1104,6 +1132,10 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         )
         self.results.scrolled_beyond_bottom.connect(self._load_next_search_page)
         layout.addWidget(self.results, 1)
+        self.music_charts = MusicCharts(lambda worker: self._start_worker(worker))
+        self.music_charts.searchRequested.connect(self._search_from_chart)
+        self.music_charts.hide()
+        layout.addWidget(self.music_charts, 1)
 
         self.search_default_layout = layout
         page.addWidget(default_view)
@@ -1111,6 +1143,13 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.excel_search_view = QWidget()
         self.excel_search_view.setObjectName("excelSearchView")
         self.excel_search_layout = ExcelPageGrid(self.excel_search_view, self.results)
+        self.excel_chart_back_tail = []
+        for column in range(1, 12):
+            cell = QLabel()
+            cell.setObjectName("excelSearchBlankCell")
+            cell.hide()
+            self.excel_search_layout.addWidget(cell, 0, column)
+            self.excel_chart_back_tail.append(cell)
         self.excel_search_input_tail = []
         for _ in range(3):
             cell = QLabel()
@@ -1123,20 +1162,25 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         )
         title_cell.setContentsMargins(4, 0, 0, 0)
         title_cell.setFixedHeight(ExcelSheetStack.cell_height)
-        self.excel_search_layout.addWidget(title_cell, 0, 0, 1, 2)
+        self.excel_search_layout.addWidget(title_cell, 1, 0, 1, 2)
         for column in range(2, 12):
             blank_cell = QLabel()
             blank_cell.setObjectName("excelSearchBlankCell")
             blank_cell.setFixedHeight(ExcelSheetStack.cell_height)
-            self.excel_search_layout.addWidget(blank_cell, 0, column)
+            self.excel_search_layout.addWidget(blank_cell, 1, column)
         for column in range(12):
             self.excel_search_layout.setColumnStretch(column, 1)
-        self.excel_search_layout.setRowStretch(3, 1)
+        self.excel_search_layout.setRowStretch(5, 1)
         page.addWidget(self.excel_search_view)
+        self.discovery_title.installEventFilter(self)
         return page
 
     def _make_result_list(self):
         listing = ExcelSearchListWidget()
+        listing.cover_labels = {}
+        listing.cover_requests = set()
+        listing.cover_epoch = 0
+        listing.viewport_changed.connect(self._search_page_prefetch_timer.start)
         listing.setObjectName("searchResults")
         listing.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         listing.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1205,6 +1249,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         )
         self.creator_status.linkActivated.connect(self._retry_creator_page)
         self.creator_order = OutlinedPushButton("最新发布 ▾")
+        self.creator_order.installEventFilter(self)
         self.creator_order.setAccessibleName("投稿排序")
         self.creator_order.clicked.connect(self._show_creator_sort_menu)
         toolbar_layout.addWidget(self.creator_order)
@@ -1480,18 +1525,29 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if self.search_tab.currentIndex() == int(excel):
             return
         if excel:
-            self.excel_search_layout.addWidget(self.search_input, 1, 0, 1, 8)
-            self.excel_search_layout.addWidget(self.search_button, 1, 8)
+            self.excel_search_layout.addWidget(self.chart_back, 0, 0)
+            self.excel_search_layout.addWidget(self.search_input, 2, 0, 1, 8)
+            self.excel_search_layout.addWidget(self.search_button, 2, 8)
             for column, cell in enumerate(self.excel_search_input_tail, 9):
-                self.excel_search_layout.addWidget(cell, 1, column)
-            self.excel_search_layout.addWidget(self.search_status, 2, 0, 1, 12)
-            self.excel_search_layout.addWidget(self.results, 3, 0, 1, 12)
+                self.excel_search_layout.addWidget(cell, 2, column)
+            self.excel_search_layout.addWidget(self.search_status, 3, 0, 1, 12)
+            self.excel_search_layout.addWidget(self.discovery_row, 4, 0, 1, 12)
+            self.excel_search_layout.addWidget(self.results, 5, 0, 1, 12)
+            self.excel_search_layout.addWidget(self.music_charts, 5, 0, 1, 12)
         else:
+            self.search_default_layout.insertWidget(0, self.chart_back, 0, Qt.AlignmentFlag.AlignLeft)
             self.search_controls_layout.addWidget(self.search_input, 1)
             self.search_controls_layout.addWidget(self.search_button)
             self.search_default_layout.addWidget(self.search_status)
+            self.search_default_layout.addWidget(self.discovery_row)
             self.search_default_layout.addWidget(self.results, 1)
+            self.search_default_layout.addWidget(self.music_charts, 1)
+        self.discovery_row.setFixedHeight(2 * ExcelSheetStack.cell_height if excel else 88)
+        self.discovery_grid.setSpacing(0 if excel else 12)
+        if not excel:
+            self.discovery_grid.set_column_edges(None)
         self.search_tab.setCurrentIndex(int(excel))
+        self._sync_discovery_controls()
 
     def show_search_result_context_menu(self, position):
         listing = self.sender() or self.results
@@ -3541,9 +3597,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.page_stack.setCurrentWidget(self.history_tab)
         tracks = tuple(self.store.list_playback_history())
         if tracks != self._displayed_history:
-            self._history_result_epoch += 1
-            self._history_cover_requests.clear()
-            self.history_cover_labels.clear()
             self._clear_result_rows(self.history_results)
             self._append_search_results(tracks, 0, history=True)
             self._displayed_history = tracks
@@ -3583,6 +3636,99 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             self._search_request_generation = None
             self.search_button.setEnabled(True)
 
+    def _on_search_text_changed(self, text):
+        if not text.strip():
+            self._show_discovery_home()
+            return
+        self._sync_discovery_controls()
+        self._schedule_search_suggestions()
+
+    def _show_discovery_home(self):
+        self.search_history_popup.hide()
+        self._dismiss_search_suggestions()
+        if self._active_chart == "music" or self._can_return_to_chart:
+            self.music_charts.reset()
+        self._can_return_to_chart = False
+        self._reset_search()
+        self.search_status.setText(self._initial_search_hint)
+
+    def _search_from_chart(self, keyword):
+        self._can_return_to_chart = True
+        self.chart_back.setToolTip(f"返回{self.music_charts.title.text()}")
+        self._search_recent_keyword(keyword)
+
+    def _return_to_chart(self):
+        self.search_history_popup.hide()
+        self._dismiss_search_suggestions()
+        self._can_return_to_chart = False
+        with QSignalBlocker(self.search_input):
+            self.search_input.clear()
+        self._reset_search(chart="music")
+        self.music_charts.table.setFocus()
+
+    def _sync_discovery_controls(self):
+        visible = self._active_chart is None
+        self.chart_back.setVisible(visible and self._can_return_to_chart)
+        self.search_controls.setVisible(visible)
+        self.search_input.setVisible(visible)
+        self.search_button.setVisible(visible)
+        if self.skin == "excel":
+            for cell in self.excel_chart_back_tail:
+                cell.setVisible(visible and self._can_return_to_chart)
+            for cell in self.excel_search_input_tail:
+                cell.setVisible(visible)
+        self.discovery_row.setVisible(visible and not self.search_input.text().strip())
+
+    def _reset_search(self, *, chart=None):
+        self._finish_search_request(self.search_generation)
+        self._active_chart = chart
+        self._sync_discovery_controls()
+        self.search_generation += 1
+        self._search_manual_retry_page = None
+        self.search_keyword = None
+        self._search_request_keyword = None
+        self._search_result_keyword = None
+        self._remaining_search_keywords.clear()
+        self._search_attempt_error = None
+        self.search_has_more = False
+        self.next_search_page = 1
+        self._clear_search_results()
+        self.music_charts.setVisible(chart == "music")
+        self.results.setVisible(chart != "music")
+        self.search_status.setVisible(chart != "music")
+        return self.search_generation
+
+    def _open_platform_charts(self, platform):
+        self.search_history_popup.hide()
+        self._dismiss_search_suggestions()
+        self._reset_search(chart="music")
+        self.music_charts.load(platform)
+
+    def _open_music_chart(self):
+        self.search_history_popup.hide()
+        self._dismiss_search_suggestions()
+        generation = self._reset_search(chart="bilibili")
+        self._set_chart_status("正在加载 Bilibili 全站音乐榜…")
+        worker = Worker(fetch_music_chart)
+        worker.signals.succeeded.connect(lambda result: self._show_music_chart(generation, result))
+        worker.signals.failed.connect(lambda _: self._show_music_chart(generation, None))
+        self._start_worker(worker)
+
+    def _set_chart_status(self, text):
+        self.search_status.setText(text)
+        self.search_status.show()
+
+    def _show_music_chart(self, generation, result):
+        if generation != self.search_generation:
+            return
+        if result is None:
+            self._set_chart_status('音乐榜加载失败，<a href="retry-chart">重新加载</a>')
+            return
+        period, entries = result
+        self._append_search_results([entry.track for entry in entries], 0, chart=entries)
+        self._set_chart_status(f"<b>Bilibili 全站音乐榜</b> · 第 {period} 期 · {len(entries)} 首")
+        self.results.scrollToTop()
+
     def search(self):
         if self.search_loading:
             return
@@ -3595,17 +3741,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         if self._search_manual_retry_page is not None and keyword == self.search_keyword:
             self._retry_search_page()
             return
-        self.search_generation += 1
-        generation = self.search_generation
-        self._search_manual_retry_page = None
-        self.search_keyword = None
-        self._search_request_keyword = None
-        self._search_result_keyword = None
-        self._remaining_search_keywords.clear()
-        self._search_attempt_error = None
-        self.search_has_more = False
-        self.next_search_page = 1
-        self._clear_search_results()
+        generation = self._reset_search()
         if is_video_link(keyword):
             self.search_status.setText("正在读取视频信息…")
             worker = Worker(fetch_video_from_url, keyword)
@@ -3662,13 +3798,14 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
                     self._workers.discard(worker)
                     if worker.function is fetch_video_pages:
                         self._video_page_requests.pop(worker.args[0].bvid, None)
-        self._cover_requests.clear()
         self._clear_result_rows(self.results)
         self.search_status.show()
-        self.cover_labels.clear()
         self.search_result_bvids.clear()
 
     def _clear_result_rows(self, listing):
+        listing.cover_epoch += 1
+        listing.cover_labels.clear()
+        listing.cover_requests.clear()
         ids = set()
         for index in range(listing.count()):
             item = listing.item(index)
@@ -3791,7 +3928,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.search_status.show()
 
     def _activate_search_status_link(self, link: str):
-        if link == "bilibili-search":
+        if link == "retry-chart":
+            self._open_music_chart()
+        elif link == "bilibili-search":
             self._open_bilibili_search()
         elif link == "retry-search-page":
             self._retry_search_page()
@@ -3839,40 +3978,28 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self.results.addItem(marker)
 
     def _append_search_results(self, tracks, page: int, *, history: bool = False,
-                               creator: bool = False, favorites: bool = False):
+                               creator: bool = False, favorites: bool = False, chart=None):
         excel = self.skin == "excel"
         border = self._theme_colors()["border"]
         if favorites:
             listing, excel_view = self.favorite_results, self.library_excel_view
-            cover_labels, cover_requests = self.favorite_cover_labels, self._favorite_cover_requests
-            epoch = self._favorite_result_epoch
-            cover_context = {"favorites": True}
         elif creator:
             listing, excel_view = self.creator_results, self.creator_tab
-            cover_labels, cover_requests = self.creator_cover_labels, self._creator_cover_requests
-            epoch = self._creator_generation
-            cover_context = {"creator": True}
         elif history:
             listing, excel_view = self.history_results, self.excel_history_view
-            cover_labels, cover_requests = self.history_cover_labels, self._history_cover_requests
-            epoch = self._history_result_epoch
-            cover_context = {"history": True}
         else:
             listing, excel_view = self.results, self.excel_search_view
-            cover_labels, cover_requests = self.cover_labels, self._cover_requests
-            epoch = self._result_epoch
-            cover_context = {"history": False}
         if tracks and page and listing is self.results:
+            self.discovery_row.hide()
             self._append_search_marker(f"— 第 {page} 页 —")
-        saved_ids = self.store.saved_playlist_ids()
-        cached_covers = {}
+        saved_ids = self.store.saved_playlist_ids(track.bvid for track in tracks)
         add_options = {"from_history": True} if history else {}
         known_collections = {
             track.bvid for track in tracks
             if not track.is_standalone and (track.page_number > 1 or (track.page_count or 0) > 1)
         } if history or favorites else set()
         row_size = QSize(0, 2 * ExcelSheetStack.cell_height if excel else 80)
-        for track in tracks:
+        for index, track in enumerate(tracks):
             item = QListWidgetItem()
             item.setSizeHint(row_size)
             item.setData(Qt.ItemDataRole.UserRole, track)
@@ -3894,10 +4021,15 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             cover.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
             cover.setObjectName("coverPlaceholder")
-            cover_labels.setdefault(track.bvid, []).append(cover)
+            labels = listing.cover_labels.setdefault(track.bvid, [])
+            labels.append(cover)
             info_layout = QVBoxLayout()
             title_row = QHBoxLayout()
             title = QLabel(track.title)
+            if chart:
+                entry = chart[index]
+                title.setTextFormat(Qt.TextFormat.PlainText)
+                title.setText(f"{entry.rank:02d}   {entry.song}  ·  {track.artist or track.author}")
             title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             collection_badge = self._make_collection_badge(row)
             pages = self._cached_video_pages(track.bvid)
@@ -3936,6 +4068,11 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             metadata.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             metadata.setObjectName("mutedText")
             metadata_layout.addWidget(metadata)
+            if chart:
+                heat = QLabel(f"·  热度 {entry.heat:,}")
+                heat.setObjectName("mutedText")
+                heat.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                metadata_layout.addWidget(heat)
             if creator and track.published_at is not None:
                 date = datetime.fromtimestamp(track.published_at, _BILIBILI_TIMEZONE).date().isoformat()
                 publication = QLabel(f"·  {date}")
@@ -3976,20 +4113,16 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
             listing.setItemWidget(item, container)
             self._update_search_result_item_size(item)
 
-            if track.cover_url:
-                image_data = cached_cover(track.cover_url)
-                if image_data is not None:
-                    cached_covers[track.bvid] = image_data
-                elif track.bvid not in cover_requests:
-                    cover_requests.add(track.bvid)
-                    worker = Worker(fetch_cover, track)
-                    worker.signals.succeeded.connect(
-                        lambda result: self._cover_loaded(result, epoch, **cover_context))
-                    self._start_worker(worker, independent_cover=listing is not self.results)
-            else:
+            if not track.cover_url:
                 cover.setText("\u6682\u65e0\u5c01\u9762")
-        for result in cached_covers.items():
-            self._cover_loaded(result, **cover_context)
+            elif len(labels) > 1 and track.bvid in listing.cover_requests:
+                source = labels[0]
+                if hasattr(source, "source_pixmap"):
+                    cover.source_pixmap = source.source_pixmap
+                    cover.setPixmap(source.pixmap())
+                else:
+                    cover.setText(source.text())
+        self._load_visible_covers(listing)
         if listing is self.results:
             self.search_status.setVisible(not excel or not listing.count())
         listing.viewport().update()
@@ -4004,19 +4137,34 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         badge.setObjectName("collectionBadge")
         return badge
 
-    def _cover_loaded(self, result: tuple[str, bytes], epoch=None, *, history=False, creator=False, favorites=False):
-        if favorites:
-            active_epoch, cover_labels = self._favorite_result_epoch, self.favorite_cover_labels
-        elif creator:
-            active_epoch, cover_labels = self._creator_generation, self.creator_cover_labels
-        elif history:
-            active_epoch, cover_labels = self._history_result_epoch, self.history_cover_labels
-        else:
-            active_epoch, cover_labels = self._result_epoch, self.cover_labels
-        if epoch is not None and epoch != active_epoch:
+    def _load_visible_covers(self, listing):
+        # Start one worker batch before first layout. Scroll and resize load the rest.
+        viewport = listing.viewport()
+        visible = listing.isVisible() and not self.isMinimized()
+        first = max(0, listing.indexAt(QPoint(1, 0)).row()) if visible else 0
+        stop = listing.count() if visible else min(listing.count(), self.cover_pool.maxThreadCount())
+        epoch = listing.cover_epoch
+        for row in range(first, stop):
+            item = listing.item(row)
+            if visible and listing.visualItemRect(item).top() >= viewport.height() + 160:
+                break
+            track = item.data(Qt.ItemDataRole.UserRole)
+            if not track or not track.cover_url or track.bvid in listing.cover_requests:
+                continue
+            listing.cover_requests.add(track.bvid)
+            data = cached_cover(track.cover_url)
+            if data is not None:
+                self._cover_loaded((track.bvid, data), epoch, listing)
+            else:
+                worker = Worker(fetch_cover, track)
+                worker.signals.succeeded.connect(lambda result: self._cover_loaded(result, epoch, listing))
+                self._start_worker(worker, independent_cover=listing is not self.results)
+
+    def _cover_loaded(self, result: tuple[str, bytes], epoch, listing):
+        if epoch != listing.cover_epoch:
             return
         bvid, image_data = result
-        covers = cover_labels.get(bvid, [])
+        covers = listing.cover_labels.get(bvid, [])
         if not covers:
             return
         image = QImage()
@@ -4227,12 +4375,10 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
     def _prefetch_search_result_pages(self):
         slots = self.metadata_pool.maxThreadCount() - len(self.search_result_pages_active)
-        if self.isMinimized() or self.search_loading or slots <= 0:
+        if self.isMinimized():
             return
         page = self.page_stack.currentWidget()
         if page is self.search_tab:
-            if self._search_manual_retry_page is not None:
-                return
             listing = self.results
         elif page is self.history_tab:
             listing = self.history_results
@@ -4243,6 +4389,9 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         else:
             return
         if not listing.isVisible():
+            return
+        self._load_visible_covers(listing)
+        if self.search_loading or slots <= 0 or (listing is self.results and self._search_manual_retry_page is not None):
             return
         viewport = listing.viewport().rect()
         first = max(0, listing.indexAt(QPoint(viewport.center().x(), viewport.top())).row())
@@ -4451,8 +4600,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         self._creator_scroll_value = 0
         self._creator_total = None
         self._creator_seen.clear()
-        self._creator_cover_requests.clear()
-        self.creator_cover_labels.clear()
         self._clear_result_rows(self.creator_results)
         self.creator_order.setVisible(not self._creator_public)
         self.creator_public_search.setText("查看全部投稿" if self._creator_public else "搜索该 UP 的公开视频")
@@ -5122,7 +5269,7 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
     def _sync_search_library_buttons(self):
         if not self.search_result_row_items:
             return
-        saved_ids = self.store.saved_playlist_ids()
+        saved_ids = self.store.saved_playlist_ids(self._result_rows_by_video)
         for item_id, item in self.search_result_row_items.items():
             self._update_result_saved_button(item_id, item.data(Qt.ItemDataRole.UserRole), saved_ids)
 
@@ -5173,9 +5320,6 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
 
         if isinstance(scope, _FavoritesScope):
             if visible_tracks != self._displayed_favorites:
-                self._favorite_result_epoch += 1
-                self._favorite_cover_requests.clear()
-                self.favorite_cover_labels.clear()
                 self._clear_result_rows(self.favorite_results)
                 self._append_search_results(visible_tracks, 0, favorites=True)
                 self._displayed_favorites = visible_tracks
@@ -5343,6 +5487,10 @@ class MainWindow(SettingsMixin, ThemeMixin, QMainWindow):
         return super().nativeEvent(event_type, message)
 
     def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize and watched is getattr(self, "discovery_title", None) and self.skin != "excel":
+            self.chart_back.setFixedWidth(event.size().width())
+        if event.type() == QEvent.Type.Resize and watched is getattr(self, "creator_order", None):
+            self.creator_subscribe_button.setFixedSize(event.size())
         if (watched is getattr(self, "library_sidebar_viewport", None)
                 and event.type() in (QEvent.Type.Resize, QEvent.Type.Move)):
             self._position_artist_search()

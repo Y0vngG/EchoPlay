@@ -4,7 +4,13 @@ from dataclasses import dataclass
 LOCAL_TRACK_PREFIX = "local-"
 
 
-@dataclass(frozen=True)
+def duration_text(seconds: int) -> str:
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+@dataclass(frozen=True, slots=True)
 class CreatorSubscription:
     uploader_id: int
     name: str
@@ -12,14 +18,14 @@ class CreatorSubscription:
     followers: int | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class VideoChapter:
     start_ms: int
     end_ms: int
     title: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Track:
     bvid: str
     title: str

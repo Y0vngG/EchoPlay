@@ -34,7 +34,6 @@ class PlaybackHistoryTests(unittest.TestCase):
                 window = MainWindow(store)
                 try:
                     window.show()
-                    window.search_input.setText("Discover query")
                     window.sidebar_history_button.click()
                     field = window.history_search_input
                     listing = window.history_results
@@ -47,6 +46,7 @@ class PlaybackHistoryTests(unittest.TestCase):
                         with self.subTest(skin=skin):
                             window._set_skin(skin)
                             window.search_nav_button.click()
+                            window.search_input.setText("Discover query")
                             app.processEvents()
                             search_height = window.search_input.height()
                             window.sidebar_history_button.click()
@@ -130,7 +130,7 @@ class PlaybackHistoryTests(unittest.TestCase):
                         window._set_skin(skin)
                         for theme in ('light', 'dark'):
                             window._set_theme(theme)
-                            window.search_nav_button.click()
+                            window.page_stack.setCurrentWidget(window.search_tab)
                             app.processEvents()
                             window.results.verticalScrollBar().setValue(120)
                             scroll = window.results.verticalScrollBar().value()
@@ -151,7 +151,7 @@ class PlaybackHistoryTests(unittest.TestCase):
                             self.assertFalse(window.search_input.isVisible())
                             self.assertEqual(window.history_results.count(), 1)
                             self.assertEqual(window.history_results.item(0).data(Qt.ItemDataRole.UserRole), track)
-                            window.search_nav_button.click()
+                            window.page_stack.setCurrentWidget(window.search_tab)
                             app.processEvents()
                             self.assertEqual(window.search_input.text(), 'last query')
                             self.assertEqual(window.search_status.text(), 'search status')

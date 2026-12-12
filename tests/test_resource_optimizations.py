@@ -677,6 +677,8 @@ class ResourceOptimizationTests(unittest.TestCase):
 
                 window.search_nav_button.click()
                 self.app.processEvents()
+                for card in window.discovery_cards:
+                    assert_hover_outline(card, colors["accent"])
                 assert_hover_outline(window.add_playlist_button, colors["border"])
                 assert_hover_outline(window.volume_button, colors["border"])
                 window.settings_nav_button.click()

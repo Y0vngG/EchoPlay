@@ -26,6 +26,82 @@ from echoplay.storage import LibraryStore
 
 
 class SearchServicePerformanceTests(unittest.TestCase):
+    def test_qq_chart_expands_preview_and_rejects_stale_or_repeated_ranks(self):
+        from echoplay.services.playlist_import import ImportSong, MusicChart, _complete_qq_chart
+
+        chart = MusicChart(4, "流行指数榜", "", 0, 0, "", "巅峰榜", 100, "2026-12-12")
+        preview = [ImportSong(str(i)) for i in range(1, 21)]
+        ranks = [{"rank": i, "title": str(i)} for i in range(21, 101)]
+        board = {"topId": 4, "period": chart.period, "song": ranks}
+        for result in (board, dict(board, period="2026-12-11"), dict(board, song=ranks[1:]), OSError()):
+            songs = preview.copy()
+            response = {"detail": {"data": {"data": result}}} if isinstance(result, dict) else result
+            with patch("echoplay.services.playlist_import._read_json", side_effect=[response]) as read:
+                _complete_qq_chart(chart, songs, None)
+                params = json.loads(read.call_args.args[1]["data"])["detail"]["param"]
+                self.assertEqual((params["offset"], params["num"]), (20, 80))
+            if result is board:
+                self.assertEqual([song.title for song in songs], [str(i) for i in range(1, 101)])
+            else:
+                self.assertEqual(songs, preview)
+
+    def test_qq_chart_uses_web_order_and_handles_missing_mv_details(self):
+        from echoplay.services.playlist_import import ImportSong, _parse_qq_chart
+
+        chart = {"topId": 4, "title": "流行指数榜", "updateTime": "2026-12-12", "totalNum": 100}
+        data = {
+            "topNavData": [{"groupName": "巅峰榜", "toplist": [chart]}],
+            "currentToplistId": 4, "data": chart,
+            "rankList": [{"songId": 2, "title": "Second"}, {"songId": 1, "title": "First"}],
+            "songInfoList": [{"id": 1, "title": "First", "interval": 65, "title_hilight": None},
+                             {"id": 2, "title": "Second", "singer": [{"name": "A"}, {"name": "B"}]}],
+        }
+        page = "window.__INITIAL_DATA__ =" + json.dumps(data).replace("null", "undefined") + "</script>"
+        charts, songs = _parse_qq_chart(page, 4)
+        self.assertEqual(charts[0].group, "巅峰榜")
+        self.assertEqual(charts[0].total, 100)
+        self.assertEqual(songs, [ImportSong("Second", "A / B"), ImportSong("First", "", 65)])
+        with self.assertRaises(ValueError):
+            _parse_qq_chart(page, 62)
+        data.update(songInfoList=[], rankList=[{"title": "MV", "singerName": "Singer"}])
+        _, songs = _parse_qq_chart("window.__INITIAL_DATA__=" + json.dumps(data), 4)
+        self.assertEqual(songs, [ImportSong("MV", "Singer")])
+
+    def test_netease_chart_fills_missing_songs_in_chart_order(self):
+        from threading import Event
+        from echoplay.services import playlist_import as playlists
+
+        first = {"id": 1, "name": "First", "ar": [{"name": "Artist"}], "dt": 61000}
+        second = {"id": 2, "name": "Second"}
+        catalog = {"code": 200, "list": [{"id": 8, "name": "飙升榜"}]}
+        detail = {"code": 200, "playlist": {"tracks": [second], "trackIds": [{"id": 1}, {"id": 2}]}}
+        with patch.object(playlists, "_read_json", side_effect=[
+            catalog, detail, {"code": 200, "songs": [first]}
+        ]) as read:
+            chart, = playlists.fetch_netease_charts()
+            songs = playlists.fetch_netease_chart_songs(chart.id, Event())
+            self.assertEqual(read.call_args.args[1]["c"], '[{"id":1}]')
+            self.assertEqual(songs, [playlists.ImportSong("First", "Artist", 61), playlists.ImportSong("Second")])
+
+    def test_music_chart_resolves_latest_published_period_across_years(self):
+        periods = {"list": {
+            "2027": [{"ID": 93, "priod": 26, "publish_time": 300},
+                     {"ID": 92, "priod": 25, "publish_time": 200}],
+            "2026": [{"ID": 91, "priod": 24, "publish_time": 100}],
+        }}
+        songs = {"list": [
+            {"rank": 2, "music_title": "Second", "creation_bvid": "BV2"},
+            {"rank": 1, "music_title": "First", "creation_bvid": "BV1", "creation_duration": 125},
+        ]}
+        with patch.object(api.time, "time", return_value=250), patch.object(
+            api, "_get_json", side_effect=[periods, songs]
+        ) as fetch:
+            period, entries = api.fetch_music_chart()
+        self.assertEqual(period, 25)
+        self.assertTrue(fetch.call_args.args[0].endswith("music_list?list_id=92"))
+        self.assertEqual([entry.song for entry in entries], ["First", "Second"])
+        self.assertEqual(entries[0].track.duration, "2:05")
+
     def setUp(self):
         api._SEARCH_SESSIONS.clear();api._COVER_CACHE.clear()
 
@@ -345,6 +421,332 @@ class SearchQueuePerformanceTests(unittest.TestCase):
     def tearDown(self):
         self.window.close();self.app.processEvents();self.directory.cleanup()
 
+    def test_discovery_cards_open_music_chart_without_playlist_import(self):
+        from echoplay.ui.main_window import PlaylistCreateDialog, _LibraryMode
+
+        window = self.window
+        window._set_library_browse_mode(_LibraryMode.FAVORITES)
+        window.page_stack.setCurrentWidget(window.search_tab)
+        window.show()
+        for skin in ("default", "excel"):
+            window._set_skin(skin)
+            self.app.processEvents()
+            cards = window.discovery_cards
+            self.assertEqual([c.text() for c in cards], ["Bilibili", "QQ音乐", "网易云音乐"])
+            self.assertTrue(all(c.isVisible() and c.height() > 0 for c in cards))
+            with patch.object(window, "_start_worker") as start:
+                cards[0].click()
+                worker = start.call_args.args[0]
+                self.assertIs(worker.function, api.fetch_music_chart)
+                self.assertFalse(window.search_input.isVisible())
+                self.assertFalse(window.discovery_row.isVisible())
+                track = Track("BV1", "Video", "Author", "3:20", "", "")
+                worker.signals.succeeded.emit((28, [api.MusicChartEntry(1, "Song", 123, track)]))
+                self.assertEqual(window.results.count(), 1)
+                self.assertIn("第 28 期", window.search_status.text())
+                self.app.processEvents()
+                self.assertTrue(window.search_nav_button.isChecked())
+                window.search_nav_button.click()
+                self.assertTrue(window.discovery_row.isVisible())
+                self.assertEqual(window.search_status.text(), window._initial_search_hint)
+                self.assertTrue(window.search_input.isVisible())
+                self.assertEqual(window.results.count(), 0)
+                cards[0].click()
+                pending = start.call_args.args[0]
+                window.search_nav_button.click()
+                pending.signals.succeeded.emit((29, [api.MusicChartEntry(1, "Song", 123, track)]))
+                self.assertEqual(window.results.count(), 0)
+                self.assertTrue(window.discovery_row.isVisible())
+                cards[0].click()
+                start.call_args.args[0].signals.failed.emit("network error")
+                window.settings_nav_button.click()
+                window.search_nav_button.click()
+                self.assertTrue(window.discovery_row.isVisible())
+                self.assertEqual(window.search_status.text(), window._initial_search_hint)
+            window.search_input.setText("music")
+            self.assertTrue(window.discovery_row.isHidden())
+            window.search_input.clear()
+            self.assertTrue(window.discovery_row.isVisible())
+            with patch.object(PlaylistCreateDialog, "exec", return_value=0) as opened, patch.object(window, "_start_worker"):
+                self.assertTrue(cards[1].isEnabled())
+                cards[1].click()
+                opened.assert_not_called()
+                self.assertTrue(window._viewing_favorites)
+                window.search_nav_button.click()
+
+    def test_chart_back_restores_selection_scroll_and_ignores_late_search(self):
+        from echoplay.services.playlist_import import ImportSong, MusicChart
+
+        window = self.window
+        window.show()
+        charts = [MusicChart(i, f"榜单{i}", "", 0, 0, "", "排行榜") for i in range(1, 40)]
+        songs = [ImportSong(f"Song {i}", "Artist", 120) for i in range(100)]
+        view = window.music_charts
+        with patch.object(window, "_start_worker") as start:
+            for skin in ("default", "excel"):
+                window._set_skin(skin)
+                for platform in (1, 2):
+                    window.search_nav_button.click()
+                    self.assertFalse(window.chart_back.isVisible())
+                    window.discovery_cards[platform].click()
+                    if platform == 1:
+                        start.call_args.args[0].signals.succeeded.emit((charts, songs))
+                    else:
+                        start.call_args.args[0].signals.succeeded.emit(charts)
+                    view.boards.setCurrentRow(25)
+                    start.call_args.args[0].signals.succeeded.emit((charts, songs) if platform == 1 else songs)
+                    self.app.processEvents()
+                    view.table.selectRow(63)
+                    view.table.verticalScrollBar().setValue(60 * view.table.rowHeight(0))
+                    view.boards.verticalScrollBar().setValue(17)
+                    offsets = (view.boards.verticalScrollBar().value(), view.table.verticalScrollBar().value())
+                    view.search.click()
+                    self.app.processEvents()
+                    pending = start.call_args.args[0]
+                    self.assertTrue(window.chart_back.isVisible())
+                    self.assertFalse(window.chart_back.icon().isNull())
+                    title = window.search_tab.findChild(QLabel, "excelSearchTitleCell" if skin == "excel" else "pageTitle")
+                    self.assertLess(window.chart_back.geometry().bottom(), title.y())
+                    if skin == "default":
+                        self.assertEqual(window.chart_back.width(), title.width())
+                    window.chart_back.click()
+                    pending.signals.succeeded.emit([Track("BV1", "Old", "Artist", "03:00", "", "")])
+                    self.app.processEvents()
+                    self.assertTrue(view.isVisible())
+                    self.assertFalse(window.chart_back.isVisible())
+                    self.assertEqual(window.results.count(), 0)
+                    self.assertEqual((view.boards.currentRow(), view.table.currentIndex().row()), (25, 63))
+                    self.assertEqual((view.boards.verticalScrollBar().value(),
+                                      view.table.verticalScrollBar().value()), offsets)
+                    self.assertIs(start.call_args.args[0], pending)
+                    window.search_nav_button.click()
+                    window.search_input.setText("ordinary")
+                    window.search()
+                    self.assertFalse(window.chart_back.isVisible())
+
+    def test_excel_chart_group_dividers_and_song_header_grid(self):
+        from echoplay.services.playlist_import import ImportSong, MusicChart
+
+        window = self.window
+        window._set_skin("excel")
+        window.show()
+        window.search_nav_button.click()
+        charts = [MusicChart(i, str(i), "", 0, 0, "", group)
+                  for i, group in ((4, "巅峰榜"), (5, "地区榜"))]
+        with patch.object(window, "_start_worker") as start:
+            window.discovery_cards[1].click()
+            start.call_args.args[0].signals.succeeded.emit((charts, [ImportSong("Song")]))
+        view = window.music_charts
+        for theme in ("light", "dark"):
+            window._set_theme(theme)
+            self.app.processEvents()
+            border = window._theme_colors()["border"]
+            boards = view.boards.viewport().grab().toImage()
+            scale = boards.devicePixelRatio()
+            for row in range(4):
+                rect = view.boards.visualItemRect(view.boards.item(row))
+                self.assertEqual(boards.pixelColor(5, round((rect.bottom() + 1) * scale) - 1).name(), border)
+            head = view.table.horizontalHeader()
+            image = head.viewport().grab().toImage()
+            for column in range(4):
+                x = round((head.sectionViewportPosition(column) + head.sectionSize(column)) * scale) - 1
+                self.assertEqual(image.pixelColor(x, image.height() // 2).name(), border)
+                for y in (0, image.height() - 1):
+                    self.assertEqual(image.pixelColor(x - 6, y).name(), border)
+
+    def test_qq_chart_defaults_to_rising_and_discards_late_responses(self):
+        from echoplay.services.playlist_import import ImportSong, MusicChart, fetch_qq_chart
+
+        window = self.window
+        window.show()
+        charts = [MusicChart(key, name, "", 0, 0, "", group, 100) for key, name, group in (
+            (62, "飙升榜", "巅峰榜"), (4, "流行指数榜", "巅峰榜"), (5, "内地榜", "地区榜"),
+        )]
+        with patch.object(window, "_start_worker") as start:
+            for skin in ("default", "excel"):
+                window._set_skin(skin)
+                window.search_nav_button.click()
+                window.discovery_cards[1].click()
+                view = window.music_charts
+                worker = start.call_args.args[0]
+                self.assertIs(worker.function, fetch_qq_chart)
+                self.assertEqual(worker.args[0], 62)
+                worker.signals.succeeded.emit((charts, [ImportSong("First", "Artist", 180)]))
+                self.assertIs(start.call_args.args[0], worker)
+                self.assertEqual(view.boards.currentItem().text(), "飙升榜")
+                self.assertEqual(view.title.text(), "QQ音乐 · 飙升榜")
+                self.assertEqual(view.table.model().index(0, 3).data(), "3:00")
+                view.boards.setCurrentRow(2)
+                stale = start.call_args.args[0]
+                self.assertEqual(stale.args[0], 4)
+                view.boards.setCurrentRow(4)
+                latest = start.call_args.args[0]
+                self.assertEqual(latest.args[0], 5)
+                latest.signals.succeeded.emit((charts, [ImportSong("New", "Artist")]))
+                stale.signals.succeeded.emit((charts, [ImportSong("Stale")]))
+                self.assertEqual(view.table.model().index(0, 1).data(), "New")
+                view.table.selectRow(0)
+                view.search.click()
+                self.assertEqual(window.search_input.text(), "New Artist")
+                window.search_nav_button.click()
+                self.assertTrue(window.discovery_row.isVisible())
+
+    def test_netease_hover_spans_every_column_and_clears_on_leave(self):
+        from PySide6.QtGui import QMouseEvent
+
+        window = self.window
+        window.show()
+        window.search_nav_button.click()
+        with patch.object(window, "_start_worker"):
+            window.discovery_cards[2].click()
+        table = window.music_charts.table
+        table.model().replace([None] * 60)
+        viewport = table.viewport()
+        for skin, theme in (("default", "light"), ("excel", "dark")):
+            window._set_skin(skin)
+            window._set_theme(theme)
+            table.verticalScrollBar().setValue(0)
+            self.app.processEvents()
+
+            def check_rows(hovered, selected=-1):
+                self.app.processEvents()
+                image = viewport.grab().toImage()
+                scale = image.devicePixelRatio()
+                first = table.rowAt(0)
+                for row in range(first, first + 3):
+                    color = window._theme_colors()["panel"]
+                    if row == selected:
+                        color = window._theme_colors()["badge"]
+                    elif row == hovered:
+                        color = "#edeff1" if theme == "light" else "#383e49"
+                    for column in range(4):
+                        point = table.visualRect(table.model().index(row, column)).center()
+                        self.assertEqual(image.pixelColor(point * scale).name(), color,
+                                         (skin, row, column, hovered, table._hover_row))
+
+            for row, column in ((1, 1), (1, 3), (2, 0)):
+                point = table.visualRect(table.model().index(row, column)).center()
+                self.app.sendEvent(viewport, QMouseEvent(
+                    QEvent.Type.MouseMove, QPointF(point), QPointF(viewport.mapToGlobal(point)),
+                    Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                ))
+                check_rows(row)
+            table.verticalScrollBar().setValue(table.rowHeight(0))
+            check_rows(3)
+            self.app.sendEvent(viewport, QEvent(QEvent.Type.Leave))
+            self.assertEqual(table._hover_row, -1)
+            table.verticalScrollBar().setValue(0)
+            check_rows(-1)
+            self.assertEqual(table.currentIndex().row(), -1)
+            self.app.sendEvent(viewport, QMouseEvent(
+                QEvent.Type.MouseMove, QPointF(point), QPointF(viewport.mapToGlobal(point)),
+                Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            ))
+            QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=point)
+            check_rows(2, selected=2)
+            self.app.sendEvent(viewport, QEvent(QEvent.Type.Leave))
+            check_rows(-1, selected=2)
+            table.setCurrentIndex(table.model().index(-1, -1))
+
+    def test_netease_discovery_switch_retry_search_and_return(self):
+        from echoplay.services.playlist_import import ImportSong, MusicChart, fetch_netease_charts
+
+        window = self.window
+        window.show()
+        charts = [MusicChart(i, name, "", 0, 0, "", "云音乐特色榜") for i, name in enumerate(("飙升榜", "新歌榜"), 1)]
+        with patch.object(window, "_start_worker") as start:
+            for skin in ("default", "excel"):
+                window._set_skin(skin)
+                window.search_nav_button.click()
+                window.discovery_cards[2].click()
+                view = window.music_charts
+                self.assertTrue(view.isVisible())
+                self.assertFalse(window.search_input.isVisible())
+                self.assertIs(start.call_args.args[0].function, fetch_netease_charts)
+                start.call_args.args[0].signals.succeeded.emit(charts)
+                old = start.call_args.args[0]
+                view.boards.setCurrentRow(2)
+                self.assertTrue(old.args[1].is_set())
+                start.call_args.args[0].signals.failed.emit("offline")
+                self.assertTrue(view.retry.isVisible())
+                view.retry.click()
+                start.call_args.args[0].signals.succeeded.emit([ImportSong("New", "Singer", 123)])
+                old.signals.succeeded.emit([ImportSong("Old")])
+                self.assertEqual(view.table.model().index(0, 1).data(), "New")
+                self.assertEqual(view.table.model().index(0, 3).data(), "2:03")
+                view.table.selectRow(0)
+                view.search.click()
+                self.assertFalse(view.isVisible())
+                self.assertEqual(window.search_input.text(), "New Singer")
+                self.assertIs(start.call_args.args[0].function, api.search_videos)
+                window.search_nav_button.click()
+                window.discovery_cards[2].click()
+                pending = start.call_args.args[0]
+                window.search_nav_button.click()
+                pending.signals.succeeded.emit(charts)
+                self.assertEqual(view.boards.count(), 0)
+                self.assertTrue(window.discovery_row.isVisible())
+
+    def test_clearing_keyword_restores_home_and_ignores_pending_page(self):
+        window = self.window
+        window.show()
+        track = Track("BV1", "Song", "Artist", "03:00", "", "")
+        with patch.object(window, "_start_worker") as start:
+            for skin in ("default", "excel"):
+                window._set_skin(skin)
+                window.search_nav_button.click()
+                window.search_input.setText("陈奕迅")
+                window.search()
+                start.call_args.args[0].signals.succeeded.emit(api.SearchResults([track], has_more=True))
+                window._load_next_search_page()
+                pending = start.call_args.args[0]
+                window.search_input.setFocus()
+                window.search_input.selectAll()
+                QTest.keyClick(window.search_input, Qt.Key.Key_Backspace)
+                self.assertTrue(window.search_button.isEnabled())
+                self.assertTrue(window.discovery_row.isVisible())
+                self.assertTrue(window.search_status.isVisible())
+                self.assertEqual(window.results.count(), 0)
+                self.assertFalse(window.search_has_more)
+                pending.signals.succeeded.emit([replace(track, bvid="BV2")])
+                self.assertEqual(window.results.count(), 0)
+                self.assertEqual(window.search_status.text(), window._initial_search_hint)
+                self.assertIn("陈奕迅", window.store.list_search_history())
+                window.search_input.setText("second")
+                window.search()
+                pending = start.call_args.args[0]
+                window.search_input.clear()
+                pending.signals.failed.emit("network error")
+                self.assertEqual(window.search_status.text(), window._initial_search_hint)
+                self.assertTrue(window.discovery_row.isVisible())
+
+    def test_discovery_click_resets_completed_and_pending_search(self):
+        window = self.window
+        window.show()
+        track = Track("BV1", "Song", "Artist", "03:00", "", "")
+        with patch.object(window, "_start_worker") as start:
+            for skin in ("default", "excel"):
+                window._set_skin(skin)
+                window.search_nav_button.click()
+                window.search_input.setText("music")
+                window.search()
+                start.call_args.args[0].signals.succeeded.emit(api.SearchResults([track], has_more=True))
+                self.assertGreater(window.results.count(), 0)
+                window.search_nav_button.click()
+                self.assertTrue(window.discovery_row.isVisible())
+                self.assertEqual(window.search_input.text(), "")
+                self.assertEqual(window.results.count(), 0)
+                self.assertFalse(window.search_has_more)
+                self.assertIn("music", window.store.list_search_history())
+                window.search_input.setText("pending")
+                window.search()
+                pending = start.call_args.args[0]
+                window.search_nav_button.click()
+                self.assertTrue(window.search_button.isEnabled())
+                pending.signals.succeeded.emit([track])
+                self.assertEqual(window.results.count(), 0)
+                self.assertEqual(window.search_status.text(), window._initial_search_hint)
+
     def test_signed_in_window_searches_public_videos_on_each_page(self):
         window = self.window
         window.bilibili_cookies = {"SESSDATA": "signed-in-account"}
@@ -534,8 +936,12 @@ class SearchQueuePerformanceTests(unittest.TestCase):
                 window._open_video_uploader(track)
                 button = window.creator_subscribe_button
                 self.assertEqual(button.text(), "订阅")
+                self.app.processEvents()
+                self.assertEqual(button.size(), window.creator_order.size())
                 button.click()
                 self.assertEqual(button.text(), "已订阅")
+                self.app.processEvents()
+                self.assertEqual(button.size(), window.creator_order.size())
                 self.assertTrue(button.isChecked())
                 self.assertFalse(button.icon().isNull())
                 window._creator_profile_loaded(42, ("Updated Author", "", None))
@@ -1080,6 +1486,8 @@ class SearchQueuePerformanceTests(unittest.TestCase):
             self.assertIn("暂无浏览记录", window.history_status.text())
             self.assertIs(window.page_stack.currentWidget(), window.history_tab)
             window.search_nav_button.click()
+            self.assertEqual(window.search_input.text(), "")
+            window.search_input.setText("第二次搜索")
             QTest.keyClick(window.search_input, Qt.Key.Key_Return)
             self.assertEqual(start.call_count, 2)
             window._search_page_succeeded([], 1, first_generation, "firstquery")
@@ -1350,7 +1758,7 @@ class SearchQueuePerformanceTests(unittest.TestCase):
             window._prefetch_search_result_pages()
             start.assert_not_called()
 
-            window.search_nav_button.click()
+            window.page_stack.setCurrentWidget(window.search_tab)
             window.results.doItemsLayout()
             self.app.processEvents()
             window._prefetch_search_result_pages()
@@ -1402,6 +1810,39 @@ class SearchQueuePerformanceTests(unittest.TestCase):
                 for pool in (w.search_pool,w.cover_pool,w.metadata_pool):self.assertTrue(pool.waitForDone(2000))
                 self.app.processEvents()
 
+    def test_result_covers_follow_viewport_without_downloading_skipped_rows(self):
+        window = self.window
+        tracks = [Track(f"BV{i}", "Title", "Author", "3:00", f"https://cover.test/{i}", "")
+                  for i in range(100)]
+        with patch.object(window, "_start_worker") as start, patch(
+            "echoplay.ui.main_window.cached_cover", return_value=None
+        ):
+            window.show()
+            window.search_nav_button.click()
+            window._append_search_results(tracks, 1)
+            self.app.processEvents()
+            listing = window.results
+            self.assertIn("BV0", listing.cover_requests)
+            self.assertNotIn("BV50", listing.cover_requests)
+            self.assertNotIn("BV99", listing.cover_requests)
+            listing.scrollToBottom()
+            window._prefetch_search_result_pages()
+            window._prefetch_search_result_pages()
+            self.assertIn("BV99", listing.cover_requests)
+            self.assertNotIn("BV50", listing.cover_requests)
+            downloads = [c.args[0].args[0].bvid for c in start.call_args_list if c.args[0].function is api.fetch_cover]
+            self.assertCountEqual(downloads, listing.cover_requests)
+
+    def test_saved_ids_use_requested_videos_across_batches(self):
+        store = self.window.store
+        first = Track("BV0", "Song", "Artist", "3:00", "", "")
+        last = replace(first, bvid="BV999")
+        part = replace(first, page_number=2)
+        store.add_tracks([first, part, last, replace(first, bvid="other")])
+        self.assertEqual(store.saved_playlist_ids([]), set())
+        self.assertEqual(store.saved_playlist_ids(f"BV{i}" for i in range(1000)),
+                         {first.playlist_id, part.playlist_id, last.playlist_id})
+
     def test_cover_download_coalescing_all_matching_rows_and_stale_results(self):
         w=self.window
         track=Track('BV1','Song','Artist','03:00','https://cover.test/unique.png','')
@@ -1409,21 +1850,21 @@ class SearchQueuePerformanceTests(unittest.TestCase):
             w._append_search_results([track,replace(track,page_number=2)],0)
             downloads=[call.args[0] for call in start.call_args_list if call.args[0].function is api.fetch_cover]
             self.assertEqual(len(downloads),1)
-            self.assertEqual(len(w.cover_labels['BV1']),2)
+            self.assertEqual(len(w.results.cover_labels['BV1']),2)
             pixmap=QPixmap(1280,720);pixmap.fill(QColor('red'))
             buffer=QBuffer();buffer.open(QIODevice.OpenModeFlag.WriteOnly);pixmap.save(buffer,'PNG')
             raw=bytes(buffer.data())
-            w._cover_loaded(('BV1',raw),w._result_epoch)
-            for label in w.cover_labels['BV1']:
+            w._cover_loaded(('BV1',raw),w.results.cover_epoch,w.results)
+            for label in w.results.cover_labels['BV1']:
                 self.assertFalse(label.pixmap().isNull())
                 self.assertLessEqual(label.source_pixmap.width(), 104)
                 self.assertLessEqual(label.source_pixmap.height(), 58)
-            old_epoch=w._result_epoch
+            old_epoch=w.results.cover_epoch
             w._clear_search_results();w._append_search_results([track],0)
-            label=w.cover_labels['BV1'][0]
-            w._cover_loaded(('BV1',raw),old_epoch)
+            label=w.results.cover_labels['BV1'][0]
+            w._cover_loaded(('BV1',raw),old_epoch,w.results)
             self.assertTrue(label.pixmap().isNull())
-            w._cover_loaded(('BV1',b''),w._result_epoch)
+            w._cover_loaded(('BV1',b''),w.results.cover_epoch,w.results)
             self.assertIn('\u5931\u8d25',label.text())
         w._clear_search_results()
         with (
@@ -1431,5 +1872,5 @@ class SearchQueuePerformanceTests(unittest.TestCase):
             patch.object(w, '_cover_loaded', wraps=w._cover_loaded) as paint_cover,
         ):
             w._append_search_results([track, replace(track, page_number=2)], 0)
-            paint_cover.assert_called_once_with((track.bvid, raw), history=False)
-        self.assertTrue(all(not label.pixmap().isNull() for label in w.cover_labels[track.bvid]))
+            paint_cover.assert_called_once_with((track.bvid, raw), w.results.cover_epoch, w.results)
+        self.assertTrue(all(not label.pixmap().isNull() for label in w.results.cover_labels[track.bvid]))
